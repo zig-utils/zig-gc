@@ -94,6 +94,11 @@ pub const StableCellId = enum(u64) {
     }
 };
 
+/// Process-unique stamps for minor trace attempts. Bindings compare them with
+/// marks they leave on shared non-cell containers, which may be reachable from
+/// several heaps, so a stamp must never repeat across heaps or attempts.
+var next_minor_trace_epoch: std.atomic.Value(u64) = .init(1);
+
 const stable_cell_id_block_size: u64 = 4096;
 var next_stable_cell_id: std.atomic.Value(u64) = .init(1);
 threadlocal var stable_cell_id_next: u64 = 0;
@@ -260,6 +265,10 @@ pub fn Heap(comptime Binding: type) type {
         const header_remembered_owner: u8 = 1 << 2;
         const header_remembered_target: u8 = 1 << 3;
         const header_minor_survivor: u8 = 1 << 4;
+        /// Set during one minor cycle on a traced or weak-processed cell that
+        /// was observed referring to a young cell. Sweep consumes it to decide
+        /// which promoted cells and old remembered owners must keep a card.
+        const header_young_edge: u8 = 1 << 5;
         pub const Header = struct {
             magic: u64,
             stable_id: StableCellId,
@@ -452,6 +461,16 @@ pub fn Heap(comptime Binding: type) type {
         collection_kind: CollectionKind = .full,
         remembered_owners: std.ArrayListUnmanaged(*Header) = .empty,
         remembered_targets: std.ArrayListUnmanaged(*Header) = .empty,
+        /// Old cells of `Binding.traceOldOnMinor` kinds must sit in the
+        /// remembered set for every minor cycle. Promotion and pruning keep
+        /// them there, so the full-heap search for them is needed only after
+        /// something empties the set or tenures cells without remembering them.
+        old_on_minor_scan_pending: bool = true,
+        /// Weak-pass attribution: `isLive` notes a young referent here while the
+        /// sweep runs a binding weak hook for one cell.
+        weak_probe_young: bool = false,
+        /// Stamp of the current minor trace attempt; see `Visitor.minorTraceEpoch`.
+        minor_trace_epoch: u64 = 0,
         remember_lock: std.atomic.Value(u32) = .init(0),
         nursery_force_full: std.atomic.Value(bool) = .init(false),
         /// True between `startMarking` and `finishMarking`: an incremental mark
@@ -540,6 +559,10 @@ pub fn Heap(comptime Binding: type) type {
             /// Heap's sticky attempt flag is authoritative: every mark-work
             /// failure aborts before weak clearing or sweep.
             oom: bool = false,
+            /// Minor cycles only: set when the cell being traced refers to a
+            /// young cell. Collector loops reset it per traced cell and copy it
+            /// into `header_young_edge`.
+            young_edge: bool = false,
 
             /// Mark a strong reference. Null-safe and idempotent (tri-color:
             /// white→grey on first sight, pushed once). The white→grey claim is
@@ -595,7 +618,12 @@ pub fn Heap(comptime Binding: type) type {
             }
 
             fn markHeader(v: *Visitor, h: *Header) void {
-                if (v.heap.collection_kind == .minor and !headerFlagLoad(h, header_young, .monotonic)) return;
+                if (v.heap.collection_kind == .minor) {
+                    if (!headerFlagLoad(h, header_young, .monotonic)) return;
+                    // An edge to a cell this cycle promotes becomes old-to-old;
+                    // only a child that stays young needs its referrer carded.
+                    if (h.age +| 1 < v.heap.tenuring_age) v.young_edge = true;
+                }
                 if (!v.heap.claimMark(h)) return; // already grey/black
                 v.heap.mark_stack.append(v.heap.aux, h) catch {
                     v.oom = true;
@@ -623,7 +651,10 @@ pub fn Heap(comptime Binding: type) type {
             /// strong edge; if the key stays white, the entry is weak.
             pub fn isMarked(v: *Visitor, cell: ?*anyopaque) bool {
                 const p = cell orelse return false;
-                if (v.heap.collection_kind == .minor and !headerFlagLoad(Self.headerOf(p), header_young, .monotonic)) return true;
+                if (v.heap.collection_kind == .minor) {
+                    if (!headerFlagLoad(Self.headerOf(p), header_young, .monotonic)) return true;
+                    v.young_edge = true;
+                }
                 // Atomic: the parallel marker reads `marked` (here, in the sweep
                 // phase, and in conservative marking) while a mutator's `claimMark`
                 // write barrier CASes it (`.acq_rel`); a plain read races that. A
@@ -639,7 +670,10 @@ pub fn Heap(comptime Binding: type) type {
             /// teaching the collector about their frame layout.
             pub fn markConservativeWord(v: *Visitor, word: usize) void {
                 const h = v.heap.headerForInteriorAddress(word) orelse return;
-                if (v.heap.collection_kind == .minor and !headerFlagLoad(h, header_young, .monotonic)) return;
+                if (v.heap.collection_kind == .minor) {
+                    if (!headerFlagLoad(h, header_young, .monotonic)) return;
+                    v.young_edge = true;
+                }
                 // `claimMark` is the atomic CAS under a concurrent/parallel mark
                 // (and a plain check otherwise), so a conservative root claim
                 // can't race a peer mutator's `writeBarrier` claim on the same
@@ -658,6 +692,17 @@ pub fn Heap(comptime Binding: type) type {
             pub fn markConservativeWords(v: *Visitor, start: [*]const usize, words: usize) void {
                 var i: usize = 0;
                 while (i < words) : (i += 1) v.markConservativeWord(start[i]);
+            }
+
+            /// Nonzero only while a stop-the-world minor cycle traces: a stamp
+            /// unique to this attempt across every heap. A binding may record it
+            /// on a shared non-cell container (a captured frame, a constant
+            /// pool) and skip that container when it meets the stamp again in
+            /// the same attempt, because the graph cannot change mid-cycle and
+            /// marking is idempotent. Zero means trace normally: full,
+            /// incremental, and concurrent marking never deduplicate.
+            pub fn minorTraceEpoch(v: *Visitor) u64 {
+                return if (v.heap.collection_kind == .minor) v.heap.minor_trace_epoch else 0;
             }
 
             /// Whether this trace is running on the marker thread *concurrently*
@@ -688,9 +733,25 @@ pub fn Heap(comptime Binding: type) type {
                 };
             }
 
+            /// A weak slot may be cleared only by a cycle that processes its
+            /// owner, so a young weak target keeps the owner carded.
+            fn noteWeakReferent(v: *Visitor, target: *anyopaque) void {
+                if (v.heap.collection_kind != .minor) return;
+                // Weak registration can run inside the sweep's ephemeron drain,
+                // which holds `alloc_lock`; use only the lock-free ownership
+                // proof and treat an unproven target as young.
+                const candidate = Self.headerOf(target);
+                if (v.heap.bindingOwnsCellAllocation(@ptrCast(candidate)) and candidate.magic == header_magic) {
+                    if (headerFlagLoad(candidate, header_young, .monotonic)) v.young_edge = true;
+                } else {
+                    v.young_edge = true;
+                }
+            }
+
             /// Register a weak slot. After marking completes, if its target
             /// stayed white the slot is set to null (the cell is dying).
             pub fn markWeak(v: *Visitor, slot: *?*anyopaque) void {
+                if (slot.*) |target| v.noteWeakReferent(target);
                 v.heap.lockWeak();
                 defer v.heap.unlockWeak();
                 v.heap.weak_slots.append(v.heap.aux, slot) catch {
@@ -703,6 +764,7 @@ pub fn Heap(comptime Binding: type) type {
             /// CAS so a concurrent embedder clear cannot race a plain store and
             /// a future retargeting API cannot lose a newly published target.
             pub fn markWeakAtomic(v: *Visitor, slot: *std.atomic.Value(?*anyopaque)) void {
+                if (slot.load(.acquire)) |target| v.noteWeakReferent(target);
                 v.heap.lockWeak();
                 defer v.heap.unlockWeak();
                 v.heap.weak_atomic_slots.append(v.heap.aux, slot) catch {
@@ -755,6 +817,9 @@ pub fn Heap(comptime Binding: type) type {
             if (!enabled and self.nursery_enabled and self.young_cells != 0)
                 self.tenureYoungPrefix();
             if (!enabled) self.clearRemembered();
+            // Cells published while the nursery was off were born old and never
+            // considered for the unbarriered-kind remembered set.
+            self.old_on_minor_scan_pending = true;
             self.nursery_enabled = enabled;
         }
 
@@ -890,6 +955,8 @@ pub fn Heap(comptime Binding: type) type {
             std.debug.assert(promoted_bytes == self.young_bytes);
             self.young_cells = 0;
             self.young_bytes = 0;
+            // These promotions are not carded; find unbarriered kinds again.
+            self.old_on_minor_scan_pending = true;
             self.promoted_cells += promoted_cells;
             self.promoted_bytes += promoted_bytes;
         }
@@ -1146,7 +1213,10 @@ pub fn Heap(comptime Binding: type) type {
         /// buffer it points into. Call only with marks still valid (before sweep).
         pub fn isLive(self: *Self, p: ?*anyopaque) bool {
             const ptr = p orelse return false;
-            if (self.collection_kind == .minor and !headerFlagLoad(headerOf(ptr), header_young, .monotonic)) return true;
+            if (self.collection_kind == .minor) {
+                if (!headerFlagLoad(headerOf(ptr), header_young, .monotonic)) return true;
+                self.weak_probe_young = true;
+            }
             return headerFlagLoad(headerOf(ptr), header_marked, .monotonic); // vs concurrent claimMark CAS
         }
 
@@ -1978,6 +2048,7 @@ pub fn Heap(comptime Binding: type) type {
             if (self.parallel) self.lockAlloc();
             _ = self.closeAndFoldPublicationShards();
             self.collection_kind = .minor;
+            self.minor_trace_epoch = next_minor_trace_epoch.fetchAdd(1, .monotonic);
             const owned_enumeration = self.bindingEnumeratesOwnedCells();
             var old_head: ?*Header = null;
             if (owned_enumeration) {
@@ -2014,11 +2085,13 @@ pub fn Heap(comptime Binding: type) type {
             var v = Visitor{ .heap = self };
             Binding.traceRoots(self.ctx, &v);
             // Bindings may identify mutable side-cell kinds whose post-creation
-            // stores are not fully owner-barriered. Treat those old cells as
-            // remembered owners for this cycle. The sweep already walks `all`,
-            // so this adds only a kind check per old cell and traces edges solely
-            // for the selected kinds.
-            if (@hasDecl(Binding, "traceOldOnMinor")) {
+            // stores are not fully owner-barriered. Those old cells must be
+            // remembered owners on every minor cycle. Promotion cards each one
+            // and pruning never retires one, so the whole old generation is
+            // searched only after an event sets `old_on_minor_scan_pending`
+            // (the set was emptied, or cells became old without promotion).
+            if (@hasDecl(Binding, "traceOldOnMinor") and self.old_on_minor_scan_pending) {
+                self.old_on_minor_scan_pending = false;
                 if (owned_enumeration) {
                     var old_it = self.cellIterator();
                     while (old_it.next()) |h| {
@@ -2035,11 +2108,11 @@ pub fn Heap(comptime Binding: type) type {
             self.lockRemember();
             for (self.remembered_owners.items) |h| {
                 if (h.magic == header_magic and !headerFlagLoad(h, header_young, .monotonic))
-                    Binding.trace(payloadOf(h), h.kind, &v);
+                    traceMinorCell(&v, h);
             }
             for (self.remembered_targets.items) |h| v.mark(payloadOf(h));
             self.unlockRemember();
-            while (self.mark_stack.pop()) |h| Binding.trace(payloadOf(h), h.kind, &v);
+            while (self.mark_stack.pop()) |h| traceMinorCell(&v, h);
             if (self.markWorkPublicationFailed()) {
                 self.abortMarkAttempt();
                 return .{ .status = .out_of_memory };
@@ -2075,6 +2148,43 @@ pub fn Heap(comptime Binding: type) type {
             self.runAfterSweep();
             self.publishCollectionPhase(.minor_post_sweep_end);
             return relocation;
+        }
+
+        /// Trace one cell during a minor cycle and record whether it refers to
+        /// a cell that stays young, which decides whether it keeps a card.
+        inline fn traceMinorCell(v: *Visitor, h: *Header) void {
+            v.young_edge = false;
+            Binding.trace(payloadOf(h), h.kind, v);
+            if (v.young_edge) headerFlagStore(h, header_young_edge, true, .monotonic);
+        }
+
+        inline fn traceOldOnMinorKind(kind: Kind) bool {
+            if (@hasDecl(Binding, "traceOldOnMinor")) return Binding.traceOldOnMinor(kind);
+            return false;
+        }
+
+        /// Drop every remembered owner that this minor cycle proved holds no
+        /// strong or weak reference to a cell that stays young. Its next young
+        /// referent arrives through an owner barrier, which re-cards it. Kinds
+        /// the binding cannot barrier stay carded unconditionally. Runs after
+        /// the weak passes (which also observe young referents) and before the
+        /// sweep cards this cycle's promotions.
+        fn pruneRememberedOwnersAfterMinorTrace(self: *Self) void {
+            self.lockRemember();
+            defer self.unlockRemember();
+            var kept: usize = 0;
+            for (self.remembered_owners.items) |h| {
+                if (h.magic != header_magic) continue;
+                const observed = headerFlagLoad(h, header_young_edge, .monotonic);
+                if (observed or traceOldOnMinorKind(h.kind) or headerFlagLoad(h, header_young, .monotonic)) {
+                    if (observed) headerFlagStore(h, header_young_edge, false, .monotonic);
+                    self.remembered_owners.items[kept] = h;
+                    kept += 1;
+                } else {
+                    headerFlagStore(h, header_remembered_owner, false, .release);
+                }
+            }
+            self.remembered_owners.items.len = kept;
         }
 
         fn clearMinorSurvivorFlags(self: *Self) void {
@@ -2457,6 +2567,14 @@ pub fn Heap(comptime Binding: type) type {
         /// `parallel` (the parallel finish holds it across its born-empty check
         /// and the sweep so no cell is born in between).
         fn sweepPhaseLocked(self: *Self, v: *Visitor) bool {
+            const minor = self.collection_kind == .minor;
+            const owned_enumeration = self.bindingEnumeratesOwnedCells();
+            // The intrusive list keeps every young cell ahead of every old one,
+            // so a minor cycle reaches each cell its weak passes must process
+            // through that young prefix plus the remembered owners. Walking
+            // the old suffix (the whole heap) only to skip it dominated nursery
+            // pauses in allocation-heavy scripts with weak state.
+            const young_prefix = minor and !owned_enumeration;
             // A binding can conservatively prove that it has never published
             // weak semantic state. In that common case all three passes below
             // are empty, and avoiding their all-list walks is material for
@@ -2470,12 +2588,25 @@ pub fn Heap(comptime Binding: type) type {
                 if (@hasDecl(Binding, "traceEphemeron")) {
                     while (true) {
                         const before = self.marked_count;
-                        var eit = self.cellIterator();
-                        while (eit.next()) |h| {
-                            if (self.shouldProcessMarkedCell(h)) Binding.traceEphemeron(self.ctx, payloadOf(h), h.kind, v);
+                        if (young_prefix) {
+                            var young = self.all;
+                            while (young) |h| : (young = h.next) {
+                                if (!headerFlagLoad(h, header_young, .monotonic)) break;
+                                if (headerFlagLoad(h, header_marked, .monotonic)) self.traceEphemeronOf(v, h);
+                            }
+                            var i: usize = 0;
+                            while (i < self.remembered_owners.items.len) : (i += 1) {
+                                const h = self.remembered_owners.items[i];
+                                if (rememberedOwnerLive(h)) self.traceEphemeronOf(v, h);
+                            }
+                        } else {
+                            var eit = self.cellIterator();
+                            while (eit.next()) |h| {
+                                if (self.shouldProcessMarkedCell(h)) self.traceEphemeronOf(v, h);
+                            }
                         }
                         while (self.mark_stack.pop()) |h| {
-                            Binding.trace(payloadOf(h), h.kind, v);
+                            if (minor) traceMinorCell(v, h) else Binding.trace(payloadOf(h), h.kind, v);
                         }
                         if (self.marked_count == before) break;
                     }
@@ -2510,9 +2641,22 @@ pub fn Heap(comptime Binding: type) type {
                 if (@hasDecl(Binding, "afterWeakRoots")) Binding.afterWeakRoots(self.ctx);
 
                 if (@hasDecl(Binding, "afterWeak")) {
-                    var wit = self.cellIterator();
-                    while (wit.next()) |h| {
-                        if (self.shouldProcessMarkedCell(h)) Binding.afterWeak(self.ctx, payloadOf(h), h.kind);
+                    if (young_prefix) {
+                        var young = self.all;
+                        while (young) |h| : (young = h.next) {
+                            if (!headerFlagLoad(h, header_young, .monotonic)) break;
+                            if (headerFlagLoad(h, header_marked, .monotonic)) self.afterWeakOf(h);
+                        }
+                        var i: usize = 0;
+                        while (i < self.remembered_owners.items.len) : (i += 1) {
+                            const h = self.remembered_owners.items[i];
+                            if (rememberedOwnerLive(h)) self.afterWeakOf(h);
+                        }
+                    } else {
+                        var wit = self.cellIterator();
+                        while (wit.next()) |h| {
+                            if (self.shouldProcessMarkedCell(h)) self.afterWeakOf(h);
+                        }
                     }
                 }
             }
@@ -2523,9 +2667,10 @@ pub fn Heap(comptime Binding: type) type {
             // before freeing anything: an aborted attempt preserves every old
             // card, while a successful full sweep may reclaim their headers.
             if (self.collection_kind == .full) self.clearRemembered();
+            // Past the last abort point: retire cards this cycle proved clean.
+            if (minor) self.pruneRememberedOwnersAfterMinorTrace();
 
             // 4. sweep the white cells.
-            const minor = self.collection_kind == .minor;
             var cycle_young_bytes: usize = 0;
             var cycle_reclaimed_young_bytes: usize = 0;
             var cycle_reclaimed_cells: usize = 0;
@@ -2541,7 +2686,6 @@ pub fn Heap(comptime Binding: type) type {
             var release_batch_len: usize = 0;
             var release_batch_bytes: usize = 0;
             var prev: ?*Header = null;
-            const owned_enumeration = self.bindingEnumeratesOwnedCells();
             var cells = self.cellIterator();
             while (cells.next()) |h| {
                 const young = headerFlagLoad(h, header_young, .monotonic);
@@ -2558,11 +2702,16 @@ pub fn Heap(comptime Binding: type) type {
                             headerFlagStore(h, header_minor_survivor, true, .release);
                         cycle_survived_cells += 1;
                         cycle_survived_bytes += total;
+                        const young_edge = headerFlagLoad(h, header_young_edge, .monotonic);
+                        if (young_edge) headerFlagStore(h, header_young_edge, false, .monotonic);
                         const next_age = h.age + 1;
                         if (!minor or next_age >= self.tenuring_age) {
                             headerFlagStore(h, header_young, false, .release);
                             h.age = tenured_age;
-                            if (minor) self.rememberOwner(h);
+                            // A promoted cell needs a card only while it still
+                            // refers to a cell this cycle kept young, or when the
+                            // binding cannot barrier its kind.
+                            if (minor and (young_edge or traceOldOnMinorKind(h.kind))) self.rememberOwner(h);
                             cycle_promoted_cells += 1;
                             cycle_promoted_bytes += total;
                         } else {
@@ -2652,6 +2801,27 @@ pub fn Heap(comptime Binding: type) type {
             return true;
         }
 
+        inline fn rememberedOwnerLive(h: *Header) bool {
+            return h.magic == header_magic and !headerFlagLoad(h, header_young, .monotonic);
+        }
+
+        fn traceEphemeronOf(self: *Self, v: *Visitor, h: *Header) void {
+            if (self.collection_kind != .minor) {
+                Binding.traceEphemeron(self.ctx, payloadOf(h), h.kind, v);
+                return;
+            }
+            v.young_edge = false;
+            Binding.traceEphemeron(self.ctx, payloadOf(h), h.kind, v);
+            if (v.young_edge) headerFlagStore(h, header_young_edge, true, .monotonic);
+        }
+
+        fn afterWeakOf(self: *Self, h: *Header) void {
+            self.weak_probe_young = false;
+            Binding.afterWeak(self.ctx, payloadOf(h), h.kind);
+            if (self.collection_kind == .minor and self.weak_probe_young)
+                headerFlagStore(h, header_young_edge, true, .monotonic);
+        }
+
         fn shouldProcessMarkedCell(self: *Self, h: *Header) bool {
             if (self.collection_kind == .full) return headerFlagLoad(h, header_marked, .monotonic);
             if (headerFlagLoad(h, header_young, .monotonic)) return headerFlagLoad(h, header_marked, .monotonic);
@@ -2665,6 +2835,8 @@ pub fn Heap(comptime Binding: type) type {
             self.remembered_owners.clearRetainingCapacity();
             self.remembered_targets.clearRetainingCapacity();
             self.unlockRemember();
+            // Unbarriered old kinds just lost their cards; find them again.
+            self.old_on_minor_scan_pending = true;
         }
 
         /// Keep old-container cards across repeated minor collections. Without
@@ -5856,4 +6028,278 @@ test "parallel concurrent mark: stale barrier append after abort is ignored" {
     t.join();
 
     try std.testing.expectEqual(@as(usize, 0), heap.barrier_buf.items.len);
+}
+
+test "minor cycle retires an owner card once its young referent is tenured" {
+    const a = std.testing.allocator;
+    var rt = TestRT{};
+    defer rt.roots.deinit(a);
+    defer rt.finalized.deinit(a);
+
+    const H = Heap(TestRT);
+    var heap = H.init(a, &rt);
+    defer heap.deinit();
+    heap.setNurseryTenuringAge(3);
+    heap.setNurseryEnabled(true);
+
+    const owner = try heap.create(TestRT.Node, .node);
+    owner.* = .{ .id = 1 };
+    try rt.roots.append(a, owner);
+    heap.collect();
+    try std.testing.expectEqual(@as(usize, 0), heap.remembered_owners.items.len);
+
+    const child = try heap.create(TestRT.Node, .node);
+    child.* = .{ .id = 2 };
+    owner.strong = child;
+    heap.writeBarrierFromManaged(owner, child);
+    try std.testing.expectEqual(@as(usize, 1), heap.remembered_owners.items.len);
+
+    // Ages 1 and 2 stay young, so the old owner keeps its card.
+    heap.collectYoung();
+    heap.collectYoung();
+    try std.testing.expectEqual(@as(usize, 1), heap.remembered_owners.items.len);
+    try std.testing.expect(H.headerFlagLoad(H.headerOf(owner), H.header_remembered_owner, .monotonic));
+
+    // The third cycle promotes the child: the owner's edge becomes old-to-old.
+    heap.collectYoung();
+    try std.testing.expectEqual(@as(usize, 0), heap.young_cells);
+    try std.testing.expectEqual(@as(usize, 0), heap.remembered_owners.items.len);
+    try std.testing.expect(!H.headerFlagLoad(H.headerOf(owner), H.header_remembered_owner, .monotonic));
+    try std.testing.expect(!H.headerFlagLoad(H.headerOf(owner), H.header_young_edge, .monotonic));
+    try std.testing.expectEqual(@as(usize, 2), heap.live_cells);
+
+    // A later young store re-cards the owner through the ordinary barrier.
+    const replacement = try heap.create(TestRT.Node, .node);
+    replacement.* = .{ .id = 3 };
+    owner.strong = replacement;
+    heap.writeBarrierFromManaged(owner, replacement);
+    try std.testing.expectEqual(@as(usize, 1), heap.remembered_owners.items.len);
+    heap.collectYoung();
+    heap.collectYoung();
+    heap.collectYoung();
+    try std.testing.expectEqual(@as(usize, 3), heap.live_cells);
+    try std.testing.expectEqual(@as(usize, 0), rt.finalized.items.len);
+    try std.testing.expectEqual(@as(usize, 0), heap.remembered_owners.items.len);
+    heap.collect();
+    try std.testing.expectEqual(@as(usize, 2), heap.live_cells);
+    try std.testing.expectEqual(@as(u32, 2), rt.finalized.items[0]);
+}
+
+test "promoted cells keep a card only while they reach a cell that stays young" {
+    const a = std.testing.allocator;
+    var rt = TestRT{};
+    defer rt.roots.deinit(a);
+    defer rt.finalized.deinit(a);
+
+    var heap = Heap(TestRT).init(a, &rt);
+    defer heap.deinit();
+    heap.setNurseryTenuringAge(2);
+    heap.setNurseryEnabled(true);
+
+    const lone = try heap.create(TestRT.Node, .node);
+    lone.* = .{ .id = 1 };
+    try rt.roots.append(a, lone);
+    const parent = try heap.create(TestRT.Node, .node);
+    parent.* = .{ .id = 2 };
+    try rt.roots.append(a, parent);
+    heap.collectYoung();
+
+    // The parent is young, so this store needs no barrier.
+    const child = try heap.create(TestRT.Node, .node);
+    child.* = .{ .id = 3 };
+    parent.strong = child;
+    heap.collectYoung();
+    // Both roots are promoted; only the parent still reaches a young cell.
+    try std.testing.expectEqual(@as(usize, 1), heap.young_cells);
+    try std.testing.expectEqual(@as(usize, 1), heap.remembered_owners.items.len);
+    try std.testing.expectEqual(@as(*anyopaque, parent), Heap(TestRT).payloadOf(heap.remembered_owners.items[0]));
+
+    // The retained child survives through that card alone, then tenures.
+    heap.collectYoung();
+    try std.testing.expectEqual(@as(usize, 3), heap.live_cells);
+    try std.testing.expectEqual(@as(usize, 0), heap.young_cells);
+    try std.testing.expectEqual(@as(usize, 0), heap.remembered_owners.items.len);
+    try std.testing.expectEqual(@as(usize, 0), rt.finalized.items.len);
+}
+
+/// A weak table whose entries are pruned through `isLive` alone, like a
+/// runtime WeakSet or FinalizationRegistry: its trace exposes no edge, so
+/// only the weak pass can observe a young key.
+const IsLiveWeakRT = struct {
+    pub const Kind = enum { node, table };
+    const Node = struct { id: u32 = 0 };
+    const Table = struct { keys: std.ArrayListUnmanaged(*Node) = .empty };
+
+    heap: ?*Heap(IsLiveWeakRT) = null,
+    roots: std.ArrayListUnmanaged(*anyopaque) = .empty,
+    finalized: std.ArrayListUnmanaged(u32) = .empty,
+
+    pub fn traceRoots(self: *IsLiveWeakRT, v: anytype) void {
+        for (self.roots.items) |r| v.mark(r);
+    }
+
+    pub fn trace(_: *anyopaque, _: Kind, _: anytype) void {}
+
+    pub fn afterWeak(self: *IsLiveWeakRT, cell: *anyopaque, kind: Kind) void {
+        if (kind != .table) return;
+        const t: *Table = @ptrCast(@alignCast(cell));
+        var i: usize = 0;
+        while (i < t.keys.items.len) {
+            if (self.heap.?.isLive(t.keys.items[i])) i += 1 else _ = t.keys.swapRemove(i);
+        }
+    }
+
+    pub fn finalize(self: *IsLiveWeakRT, cell: *anyopaque, kind: Kind) void {
+        switch (kind) {
+            .node => self.finalized.append(std.testing.allocator, @as(*Node, @ptrCast(@alignCast(cell))).id) catch {},
+            .table => @as(*Table, @ptrCast(@alignCast(cell))).keys.deinit(std.testing.allocator),
+        }
+    }
+};
+
+test "an old weak owner keeps its card while a weak pass sees a young key" {
+    const a = std.testing.allocator;
+    var rt = IsLiveWeakRT{};
+    defer rt.roots.deinit(a);
+    defer rt.finalized.deinit(a);
+
+    var heap = Heap(IsLiveWeakRT).init(a, &rt);
+    rt.heap = &heap;
+    defer heap.deinit();
+    heap.setNurseryTenuringAge(3);
+    heap.setNurseryEnabled(true);
+
+    const table = try heap.create(IsLiveWeakRT.Table, .table);
+    table.* = .{};
+    try rt.roots.append(a, table);
+    heap.collect();
+
+    const key = try heap.create(IsLiveWeakRT.Node, .node);
+    key.* = .{ .id = 7 };
+    try rt.roots.append(a, key);
+    try table.keys.append(a, key);
+    heap.writeBarrierWeak(table);
+
+    // The key survives young; only the weak pass saw it, and that must be
+    // enough to keep the table carded for the cycle in which the key dies.
+    heap.collectYoung();
+    try std.testing.expectEqual(@as(usize, 1), heap.remembered_owners.items.len);
+    _ = rt.roots.pop();
+    heap.collectYoung();
+    try std.testing.expectEqual(@as(usize, 0), table.keys.items.len);
+    try std.testing.expectEqual(@as(u32, 7), rt.finalized.items[0]);
+
+    // With no young key left, the next cycle retires the card.
+    const garbage = try heap.create(IsLiveWeakRT.Node, .node);
+    garbage.* = .{ .id = 8 };
+    heap.collectYoung();
+    try std.testing.expectEqual(@as(usize, 0), heap.remembered_owners.items.len);
+}
+
+test "unbarriered old kinds stay carded without rescanning the old generation" {
+    const a = std.testing.allocator;
+    var rt = EphRT{};
+    defer rt.roots.deinit(a);
+    defer rt.finalized.deinit(a);
+
+    var heap = Heap(EphRT).init(a, &rt);
+    defer heap.deinit();
+    heap.setNurseryEnabled(true);
+
+    const table = try heap.create(EphRT.Table, .table);
+    table.* = .{};
+    try rt.roots.append(a, table);
+    heap.collect();
+    try std.testing.expect(heap.old_on_minor_scan_pending);
+
+    // The first minor cycle finds the old table once.
+    const first_garbage = try heap.create(EphRT.Node, .node);
+    first_garbage.* = .{ .id = 10 };
+    heap.collectYoung();
+    try std.testing.expect(!heap.old_on_minor_scan_pending);
+    try std.testing.expectEqual(@as(usize, 1), heap.remembered_owners.items.len);
+
+    // Its card survives pruning although nothing young is reachable, so an
+    // unbarriered store between cycles is still traced.
+    const second_garbage = try heap.create(EphRT.Node, .node);
+    second_garbage.* = .{ .id = 11 };
+    heap.collectYoung();
+    try std.testing.expectEqual(@as(usize, 1), heap.remembered_owners.items.len);
+    const key = try heap.create(EphRT.Node, .node);
+    key.* = .{ .id = 1 };
+    const value = try heap.create(EphRT.Node, .node);
+    value.* = .{ .id = 2 };
+    try rt.roots.append(a, key);
+    try table.entries.append(a, .{ .key = key, .value = value });
+    heap.collectYoung();
+    try std.testing.expectEqual(@as(usize, 3), heap.live_cells);
+    try std.testing.expectEqualSlices(u32, &.{ 10, 11 }, rt.finalized.items);
+
+    // A promoted cell of an unbarriered kind is carded at promotion.
+    const late_table = try heap.create(EphRT.Table, .table);
+    late_table.* = .{};
+    try rt.roots.append(a, late_table);
+    heap.collectYoung();
+    try std.testing.expectEqual(@as(usize, 2), heap.remembered_owners.items.len);
+}
+
+const EpochRT = struct {
+    pub const Kind = enum { node };
+    const Node = struct { next: ?*Node = null };
+
+    roots: std.ArrayListUnmanaged(*Node) = .empty,
+    epochs: std.ArrayListUnmanaged(u64) = .empty,
+
+    pub fn traceRoots(self: *EpochRT, v: anytype) void {
+        for (self.roots.items) |r| v.mark(r);
+    }
+
+    pub fn trace(cell: *anyopaque, _: Kind, v: anytype) void {
+        const n: *Node = @ptrCast(@alignCast(cell));
+        const rt: *EpochRT = v.heap.ctx;
+        rt.epochs.append(std.testing.allocator, v.minorTraceEpoch()) catch {};
+        v.mark(n.next);
+    }
+
+    pub fn finalize(_: *EpochRT, _: *anyopaque, _: Kind) void {}
+};
+
+test "minor trace epochs are unique per attempt and absent from full marking" {
+    const a = std.testing.allocator;
+    var rt = EpochRT{};
+    defer rt.roots.deinit(a);
+    defer rt.epochs.deinit(a);
+
+    var heap = Heap(EpochRT).init(a, &rt);
+    defer heap.deinit();
+    heap.setNurseryEnabled(true);
+
+    const tail = try heap.create(EpochRT.Node, .node);
+    tail.* = .{};
+    const head = try heap.create(EpochRT.Node, .node);
+    head.* = .{ .next = tail };
+    try rt.roots.append(a, head);
+
+    heap.collectYoung();
+    try std.testing.expectEqual(@as(usize, 2), rt.epochs.items.len);
+    const first = rt.epochs.items[0];
+    try std.testing.expect(first != 0);
+    try std.testing.expectEqual(first, rt.epochs.items[1]);
+
+    rt.epochs.clearRetainingCapacity();
+    const young = try heap.create(EpochRT.Node, .node);
+    young.* = .{};
+    head.next = young;
+    heap.writeBarrierFromManaged(head, young);
+    heap.collectYoung();
+    try std.testing.expect(rt.epochs.items.len != 0);
+    for (rt.epochs.items) |epoch| {
+        try std.testing.expect(epoch != 0);
+        try std.testing.expect(epoch != first);
+    }
+
+    rt.epochs.clearRetainingCapacity();
+    heap.collect();
+    try std.testing.expect(rt.epochs.items.len != 0);
+    for (rt.epochs.items) |epoch| try std.testing.expectEqual(@as(u64, 0), epoch);
 }
