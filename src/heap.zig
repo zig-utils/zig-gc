@@ -454,6 +454,8 @@ pub fn Heap(comptime Binding: type) type {
         /// aborted attempt frees no cells and retries from a freshly whitened graph.
         aborted_collections: usize = 0,
         nursery_threshold_bytes: usize = default_nursery_threshold_bytes,
+        /// Floor of the adaptive nursery threshold; see `setNurseryMinimumBytes`.
+        nursery_minimum_bytes: usize = min_nursery_threshold_bytes,
         tenuring_age: u8 = default_tenuring_age,
         nursery_enabled: bool = false,
         moving_nursery_enabled: bool = false,
@@ -466,6 +468,13 @@ pub fn Heap(comptime Binding: type) type {
         /// them there, so the full-heap search for them is needed only after
         /// something empties the set or tenures cells without remembering them.
         old_on_minor_scan_pending: bool = true,
+        /// True while no young cell carries a mark bit. A successful minor
+        /// sweep clears the mark of every survivor that stays young, and a
+        /// full sweep leaves no young cell, so the next minor can skip the
+        /// pass that whitened the nursery (a header touch per young cell,
+        /// mostly cache misses). Any abandoned attempt can leave marks behind,
+        /// so it clears this and the next minor whitens explicitly.
+        young_marks_clear: bool = true,
         /// Weak-pass attribution: `isLive` notes a young referent here while the
         /// sweep runs a binding weak hook for one cell.
         weak_probe_young: bool = false,
@@ -841,6 +850,18 @@ pub fn Heap(comptime Binding: type) type {
             return self.moving_nursery_enabled;
         }
 
+        /// Raise or lower the floor the adaptive nursery threshold decays to
+        /// (and start from it). Each minor cycle pays a fixed cost for roots and
+        /// remembered owners, and a larger nursery lets more short-lived cells
+        /// die before they are traced, at the price of that many more young
+        /// bytes resident between cycles.
+        pub fn setNurseryMinimumBytes(self: *Self, bytes: usize) void {
+            std.debug.assert(bytes > 0);
+            std.debug.assert(!self.marking.load(.acquire));
+            self.nursery_minimum_bytes = bytes;
+            self.nursery_threshold_bytes = @max(self.nursery_threshold_bytes, bytes);
+        }
+
         /// Select how many successful minor collections a young cell must
         /// survive before promotion. One preserves the original single-cycle
         /// nursery policy; larger values retain a measured multi-age nursery.
@@ -968,15 +989,15 @@ pub fn Heap(comptime Binding: type) type {
         }
 
         fn nextNurseryThreshold(self: *Self, young_bytes: usize, survivor_bytes: usize) usize {
-            const survivor_target = @max(min_nursery_threshold_bytes, doubledBytes(survivor_bytes));
-            const decay_floor = @max(min_nursery_threshold_bytes, self.nursery_threshold_bytes / 2);
+            const survivor_target = @max(self.nursery_minimum_bytes, doubledBytes(survivor_bytes));
+            const decay_floor = @max(self.nursery_minimum_bytes, self.nursery_threshold_bytes / 2);
             const adaptive = @max(survivor_target, decay_floor);
             // Decay remains gradual, but growth should not jump past the young
             // batch that was just measured. Otherwise high-survival bursts can
             // skip the next quiescent minor and carry a whole dead batch until a
             // later boundary.
             if (adaptive <= self.nursery_threshold_bytes or young_bytes == 0) return adaptive;
-            const observed_cap = @max(self.nursery_threshold_bytes, @max(min_nursery_threshold_bytes, young_bytes));
+            const observed_cap = @max(self.nursery_threshold_bytes, @max(self.nursery_minimum_bytes, young_bytes));
             return @min(adaptive, observed_cap);
         }
 
@@ -2052,19 +2073,26 @@ pub fn Heap(comptime Binding: type) type {
             const owned_enumeration = self.bindingEnumeratesOwnedCells();
             var old_head: ?*Header = null;
             if (owned_enumeration) {
-                var cells = self.cellIterator();
-                while (cells.next()) |h| {
-                    if (headerFlagLoad(h, header_young, .monotonic))
-                        headerFlagStore(h, header_marked, false, .monotonic);
+                if (!self.young_marks_clear) {
+                    var cells = self.cellIterator();
+                    while (cells.next()) |h| {
+                        if (headerFlagLoad(h, header_young, .monotonic))
+                            headerFlagStore(h, header_marked, false, .monotonic);
+                    }
                 }
-            } else {
+            } else if (!self.young_marks_clear or
+                (@hasDecl(Binding, "traceOldOnMinor") and self.old_on_minor_scan_pending))
+            {
+                // The traceOldOnMinor search below starts from the first old cell.
                 old_head = self.all;
                 while (old_head) |h| {
                     if (!headerFlagLoad(h, header_young, .monotonic)) break;
-                    headerFlagStore(h, header_marked, false, .monotonic);
+                    if (!self.young_marks_clear) headerFlagStore(h, header_marked, false, .monotonic);
                     old_head = h.next;
                 }
             }
+            if (debug_build) self.assertYoungMarksClear();
+            self.young_marks_clear = false;
             self.marked_count = 0;
             self.mark_stack.clearRetainingCapacity();
             self.mark_stack.ensureTotalCapacity(self.aux, self.young_cells) catch self.noteMarkWorkFailure();
@@ -2185,6 +2213,20 @@ pub fn Heap(comptime Binding: type) type {
                 }
             }
             self.remembered_owners.items.len = kept;
+        }
+
+        /// Debug check of the `young_marks_clear` invariant, over the young
+        /// prefix (or every owned cell) that the skipped pass used to whiten.
+        fn assertYoungMarksClear(self: *Self) void {
+            const owned_enumeration = self.bindingEnumeratesOwnedCells();
+            var cells = self.cellIterator();
+            while (cells.next()) |h| {
+                if (!headerFlagLoad(h, header_young, .monotonic)) {
+                    if (owned_enumeration) continue;
+                    break;
+                }
+                std.debug.assert(!headerFlagLoad(h, header_marked, .monotonic));
+            }
         }
 
         fn clearMinorSurvivorFlags(self: *Self) void {
@@ -2510,6 +2552,7 @@ pub fn Heap(comptime Binding: type) type {
         /// bits are disposable: the next attempt whitens the eligible graph.
         fn abortMarkAttempt(self: *Self) void {
             const aborted_kind = self.collection_kind;
+            self.young_marks_clear = false;
             self.marking.store(false, .release);
             self.concurrent.store(false, .release);
             self.lockBarrier();
@@ -2718,6 +2761,8 @@ pub fn Heap(comptime Binding: type) type {
                             h.age = next_age;
                             cycle_retained_young_cells += 1;
                             cycle_retained_young_bytes += total;
+                            // Leave the nursery white for the next minor.
+                            headerFlagStore(h, header_marked, false, .monotonic);
                         }
                     }
                     prev = h;
@@ -2796,6 +2841,7 @@ pub fn Heap(comptime Binding: type) type {
                 self.threshold_bytes = @max(64 * 1024, self.bytes_live * 2);
             }
             if (!minor) self.clearRemembered();
+            self.young_marks_clear = true;
             self.nursery_force_full.store(false, .release);
             self.trimCollectorScratch();
             return true;
@@ -4037,6 +4083,27 @@ test "nursery reclaims young garbage and tenures root survivors" {
     try std.testing.expectEqual(@as(u32, 2), rt.finalized.items[0]);
     heap.threshold_bytes = 1;
     try std.testing.expect(heap.shouldCollectOld());
+}
+
+test "nursery threshold decays to the embedder's configured floor" {
+    const a = std.testing.allocator;
+    var rt = TestRT{};
+    defer rt.roots.deinit(a);
+    defer rt.finalized.deinit(a);
+
+    const H = Heap(TestRT);
+    var heap = H.init(a, &rt);
+    defer heap.deinit();
+    heap.setNurseryEnabled(true);
+    const floor = 2 * H.min_nursery_threshold_bytes;
+    heap.setNurseryMinimumBytes(floor);
+    try std.testing.expectEqual(floor, heap.nursery_threshold_bytes);
+
+    const garbage = try heap.create(TestRT.Node, .node);
+    garbage.* = .{ .id = 1 };
+    heap.collectYoung();
+    try std.testing.expectEqual(@as(usize, 0), heap.live_cells);
+    try std.testing.expectEqual(floor, heap.nursery_threshold_bytes);
 }
 
 test "nursery mark-work OOM aborts without promotion or reclaim" {
