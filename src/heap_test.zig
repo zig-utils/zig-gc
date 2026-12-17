@@ -5179,3 +5179,124 @@ test "fuzzer: randomized SlabPool generational, incremental-sweep, and moving-nu
         }
     }
 }
+
+test "all_marks_clear skips full-heap whiten after sweep and resets on abort" {
+    const a = std.testing.allocator;
+    var rt = TestRT{};
+    defer rt.roots.deinit(a);
+    defer rt.finalized.deinit(a);
+
+    var scratch = std.testing.FailingAllocator.init(a, .{});
+    var heap = Heap(TestRT).init(a, &rt);
+    heap.setAuxAllocator(scratch.allocator());
+    defer heap.deinit();
+
+    // Fresh heap starts with all marks clear.
+    try std.testing.expect(heap.all_marks_clear);
+    const root = try heap.createInit(TestRT.Node, .node, .{ .id = 1 });
+    const child = try heap.createInit(TestRT.Node, .node, .{ .id = 2 });
+    root.strong = child;
+    try rt.roots.append(a, root);
+    try std.testing.expect(heap.all_marks_clear);
+
+    // Completed full STW collection clears survivor mark bits and restores `all_marks_clear`.
+    heap.collect();
+    try std.testing.expect(heap.all_marks_clear);
+    try std.testing.expect(!Heap(TestRT).headerFlagLoad(Heap(TestRT).headerOf(root), Heap(TestRT).header_marked, .monotonic));
+    try std.testing.expect(!Heap(TestRT).headerFlagLoad(Heap(TestRT).headerOf(child), Heap(TestRT).header_marked, .monotonic));
+
+    // Completed incremental sweep also leaves `all_marks_clear == true`.
+    _ = try heap.createInit(TestRT.Node, .node, .{ .id = 99 });
+    heap.startMarking();
+    try std.testing.expect(!heap.all_marks_clear);
+    while (!heap.markStep(1)) {}
+    heap.finishMarkingIncrementalSweep();
+    while (!heap.sweepStep(1)) {}
+    try std.testing.expect(heap.all_marks_clear);
+    try std.testing.expectEqual(@as(usize, 2), heap.live_cells);
+
+    // An aborted collection leaves `all_marks_clear == false`, and the next full
+    // cycle explicitly whitens and recovers cleanly.
+    const orphan = try heap.createInit(TestRT.Node, .node, .{ .id = 100 });
+    _ = orphan;
+    heap.startMarking();
+    scratch.fail_index = scratch.alloc_index;
+    heap.mark_work_failed.store(true, .release);
+    heap.finishMarking();
+    try std.testing.expect(!heap.all_marks_clear);
+
+    scratch.fail_index = std.math.maxInt(usize);
+    heap.collect();
+    try std.testing.expect(heap.all_marks_clear);
+    try std.testing.expectEqual(@as(usize, 2), heap.live_cells);
+    try heap.verifyHeap();
+}
+
+test "in-header forwarding compacts mixed pinned/moved graphs and packs RelocationRecord to 32 bytes" {
+    const a = std.testing.allocator;
+    const MixRT = struct {
+        pub const Kind = enum { movable, pinned };
+        const Cell = struct {
+            id: u32 = 0,
+            peer: ?*Cell = null,
+        };
+        roots: std.ArrayListUnmanaged(*Cell) = .empty,
+        saw_stable_id: u64 = 0,
+
+        pub fn hasWeakWork(_: *@This()) bool {
+            return false;
+        }
+        pub fn traceRoots(self: *@This(), v: anytype) void {
+            for (self.roots.items) |r| v.markNonNull(r);
+        }
+        pub fn trace(cell: *anyopaque, _: Kind, v: anytype) void {
+            const c: *Cell = @ptrCast(@alignCast(cell));
+            v.mark(c.peer);
+        }
+        pub fn canRelocate(_: *@This(), _: *anyopaque, kind: Kind) bool {
+            return kind == .movable;
+        }
+        pub fn relocateRoots(self: *@This(), v: anytype) void {
+            for (self.roots.items) |*r| {
+                if (v.moved(r.*)) {
+                    if (v.stableId(r.*)) |sid| self.saw_stable_id = @backingInt(sid);
+                }
+                r.* = v.resolveTyped(Cell, r.*);
+            }
+        }
+        pub fn relocateCell(_: *@This(), cell: *anyopaque, _: Kind, v: anytype) void {
+            const c: *Cell = @ptrCast(@alignCast(cell));
+            v.resolveSlot(Cell, &c.peer);
+        }
+        pub fn finalize(_: *@This(), _: *anyopaque, _: Kind) void {}
+    };
+
+    if (@sizeOf(usize) == 8) {
+        try std.testing.expectEqual(@as(usize, 32), @sizeOf(RelocationRecord(MixRT.Kind)));
+    }
+
+    var rt = MixRT{};
+    defer rt.roots.deinit(a);
+    var heap = Heap(MixRT).init(a, &rt);
+    defer heap.deinit();
+
+    const pinned = try heap.createInit(MixRT.Cell, .pinned, .{ .id = 1 });
+    const movable = try heap.createInit(MixRT.Cell, .movable, .{ .id = 2 });
+    const expected_sid = @backingInt(heap.cellMetadata(movable).?.id);
+    const old_pinned_addr = @intFromPtr(pinned);
+    const old_movable_addr = @intFromPtr(movable);
+    pinned.peer = movable;
+    movable.peer = pinned;
+    try rt.roots.appendSlice(a, &.{ pinned, movable });
+
+    // MixRT has NO verify hooks -> runs completely hash-table-free using O(1) in-header forwarding!
+    const res = heap.collectAndCompact();
+    try std.testing.expectEqual(Heap(MixRT).CompactionStatus.compacted, res.status);
+    try std.testing.expectEqual(@as(usize, 1), res.moved_cells);
+    try std.testing.expectEqual(old_pinned_addr, @intFromPtr(rt.roots.items[0]));
+    try std.testing.expect(@intFromPtr(rt.roots.items[1]) != old_movable_addr);
+    try std.testing.expectEqual(expected_sid, rt.saw_stable_id);
+    try std.testing.expectEqual(rt.roots.items[1], rt.roots.items[0].peer.?);
+    try std.testing.expectEqual(rt.roots.items[0], rt.roots.items[1].peer.?);
+    try heap.verifyHeap();
+}
