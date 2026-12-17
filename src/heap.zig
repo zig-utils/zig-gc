@@ -104,25 +104,27 @@ var next_stable_cell_id: std.atomic.Value(u64) = .init(1);
 threadlocal var stable_cell_id_next: u64 = 0;
 threadlocal var stable_cell_id_end: u64 = 0;
 
-fn allocateStableCellId() StableCellId {
-    if (stable_cell_id_next == stable_cell_id_end) {
-        var first = next_stable_cell_id.load(.monotonic);
-        while (true) {
-            if (first == 0 or first == std.math.maxInt(u64))
-                @panic("zig-gc stable cell identity exhausted");
-            const end = first + @min(stable_cell_id_block_size, std.math.maxInt(u64) - first);
-            if (next_stable_cell_id.cmpxchgWeak(first, end, .monotonic, .monotonic)) |observed| {
-                first = observed;
-                continue;
-            }
-            stable_cell_id_next = first;
-            stable_cell_id_end = end;
-            break;
-        }
+fn allocateStableCellIdRange(count: usize) u64 {
+    std.debug.assert(count > 0);
+    const n: u64 = @intCast(count);
+    if (stable_cell_id_end - stable_cell_id_next >= n) {
+        const id = stable_cell_id_next;
+        stable_cell_id_next += n;
+        return id;
     }
-    const id = stable_cell_id_next;
-    stable_cell_id_next += 1;
-    return .init(id);
+    const block = @max(stable_cell_id_block_size, n);
+    const first = next_stable_cell_id.fetchAdd(block, .monotonic);
+    if (first == 0 or first > std.math.maxInt(u64) - block)
+        @panic("zig-gc stable cell identity exhausted");
+    if (block > n) {
+        stable_cell_id_next = first + n;
+        stable_cell_id_end = first + block;
+    }
+    return first;
+}
+
+fn allocateStableCellId() StableCellId {
+    return .init(allocateStableCellIdRange(1));
 }
 
 pub const RelocationState = enum {
@@ -311,28 +313,25 @@ pub fn Heap(comptime Binding: type) type {
             return h.size;
         }
 
-        fn headerFlagStore(h: *Header, mask: u8, value: bool, comptime order: std.builtin.AtomicOrder) void {
-            var current = @atomicLoad(u8, &h.flags, .monotonic);
-            while (true) {
-                const updated = if (value) current | mask else current & ~mask;
-                if (@cmpxchgWeak(u8, &h.flags, current, updated, order, .monotonic)) |observed| {
-                    current = observed;
-                    continue;
-                }
-                return;
+        inline fn headerFlagStore(h: *Header, mask: u8, value: bool, comptime order: std.builtin.AtomicOrder) void {
+            if (value) {
+                _ = @atomicRmw(u8, &h.flags, .Or, mask, order);
+            } else {
+                _ = @atomicRmw(u8, &h.flags, .And, ~mask, order);
             }
         }
 
-        fn headerFlagSetIfClear(h: *Header, mask: u8, comptime order: std.builtin.AtomicOrder) bool {
-            var current = @atomicLoad(u8, &h.flags, .monotonic);
-            while (true) {
-                if (current & mask != 0) return false;
-                if (@cmpxchgWeak(u8, &h.flags, current, current | mask, order, .monotonic)) |observed| {
-                    current = observed;
-                    continue;
-                }
-                return true;
-            }
+        inline fn headerFlagSetIfClear(h: *Header, mask: u8, comptime order: std.builtin.AtomicOrder) bool {
+            if ((@atomicLoad(u8, &h.flags, .monotonic) & mask) != 0) return false;
+            return (@atomicRmw(u8, &h.flags, .Or, mask, order) & mask) == 0;
+        }
+
+        inline fn headerFlagSetPlain(h: *Header, mask: u8) void {
+            h.flags |= mask;
+        }
+
+        inline fn headerFlagClearPlain(h: *Header, mask: u8) void {
+            h.flags &= ~mask;
         }
 
         /// Fixed offset from a header to its payload. 16-byte aligned so any
@@ -1529,10 +1528,11 @@ pub fn Heap(comptime Binding: type) type {
             const nursery_snapshot = self.isNurseryEnabled();
             if (owned_fast_path) {
                 if (self.beginShardedPublication(nursery_snapshot)) |shard| {
-                    for (out) |payload| {
+                    const id_base = allocateStableCellIdRange(out.len);
+                    for (out, 0..) |payload, i| {
                         const h = headerOf(payload);
                         h.magic = header_magic;
-                        h.stable_id = allocateStableCellId();
+                        h.stable_id = .init(id_base + i);
                         h.next = null;
                         h.size = @intCast(@sizeOf(T));
                         h.kind = kind;
@@ -1548,10 +1548,11 @@ pub fn Heap(comptime Binding: type) type {
             var private_head: ?*Header = null;
             var private_tail: ?*Header = null;
             if (owned_fast_path and !self.marking.load(.acquire)) {
-                for (out) |payload| {
+                const id_base = allocateStableCellIdRange(out.len);
+                for (out, 0..) |payload, i| {
                     const h = headerOf(payload);
                     h.magic = header_magic;
-                    h.stable_id = allocateStableCellId();
+                    h.stable_id = .init(id_base + i);
                     h.next = if (owned_enumeration) null else private_head;
                     h.size = @intCast(@sizeOf(T));
                     h.kind = kind;
@@ -1785,8 +1786,8 @@ pub fn Heap(comptime Binding: type) type {
                 _ = @atomicRmw(usize, &self.marked_count, .Add, 1, .monotonic);
                 return true;
             }
-            if (headerFlagLoad(h, header_marked, .monotonic)) return false;
-            headerFlagStore(h, header_marked, true, .monotonic);
+            if ((h.flags & header_marked) != 0) return false;
+            headerFlagSetPlain(h, header_marked);
             self.marked_count += 1;
             return true;
         }
@@ -1842,7 +1843,7 @@ pub fn Heap(comptime Binding: type) type {
             self.collection_kind = .full;
             _ = self.closeAndFoldPublicationShards();
             var it = self.cellIterator();
-            while (it.next()) |h| headerFlagStore(h, header_marked, false, .monotonic);
+            while (it.next()) |h| headerFlagClearPlain(h, header_marked);
             self.marked_count = 0;
             self.mark_stack.clearRetainingCapacity();
             // Reserve the mark stack to the live-cell count up front — the grey
@@ -2157,8 +2158,8 @@ pub fn Heap(comptime Binding: type) type {
                 if (!self.young_marks_clear) {
                     var cells = self.cellIterator();
                     while (cells.next()) |h| {
-                        if (headerFlagLoad(h, header_young, .monotonic))
-                            headerFlagStore(h, header_marked, false, .monotonic);
+                        if ((h.flags & header_young) != 0)
+                            headerFlagClearPlain(h, header_marked);
                     }
                 }
             } else if (!self.young_marks_clear or
@@ -2167,8 +2168,8 @@ pub fn Heap(comptime Binding: type) type {
                 // The traceOldOnMinor search below starts from the first old cell.
                 old_head = self.all;
                 while (old_head) |h| {
-                    if (!headerFlagLoad(h, header_young, .monotonic)) break;
-                    if (!self.young_marks_clear) headerFlagStore(h, header_marked, false, .monotonic);
+                    if ((h.flags & header_young) == 0) break;
+                    if (!self.young_marks_clear) headerFlagClearPlain(h, header_marked);
                     old_head = h.next;
                 }
             }
@@ -2265,7 +2266,7 @@ pub fn Heap(comptime Binding: type) type {
         inline fn traceMinorCell(v: *Visitor, h: *Header) void {
             v.young_edge = false;
             Binding.trace(payloadOf(h), h.kind, v);
-            if (v.young_edge) headerFlagStore(h, header_young_edge, true, .monotonic);
+            if (v.young_edge) headerFlagSetPlain(h, header_young_edge);
         }
 
         inline fn traceOldOnMinorKind(kind: Kind) bool {
@@ -2285,13 +2286,13 @@ pub fn Heap(comptime Binding: type) type {
             var kept: usize = 0;
             for (self.remembered_owners.items) |h| {
                 if (h.magic != header_magic) continue;
-                const observed = headerFlagLoad(h, header_young_edge, .monotonic);
-                if (observed or traceOldOnMinorKind(h.kind) or headerFlagLoad(h, header_young, .monotonic)) {
-                    if (observed) headerFlagStore(h, header_young_edge, false, .monotonic);
+                const observed = (h.flags & header_young_edge) != 0;
+                if (observed or traceOldOnMinorKind(h.kind) or (h.flags & header_young) != 0) {
+                    if (observed) headerFlagClearPlain(h, header_young_edge);
                     self.remembered_owners.items[kept] = h;
                     kept += 1;
                 } else {
-                    headerFlagStore(h, header_remembered_owner, false, .release);
+                    headerFlagClearPlain(h, header_remembered_owner);
                 }
             }
             self.remembered_owners.items.len = kept;
@@ -2832,15 +2833,29 @@ pub fn Heap(comptime Binding: type) type {
                 if (minor and young) cycle_young_bytes += total;
                 if (headerFlagLoad(h, header_marked, .monotonic)) {
                     if (young) {
-                        if (minor and self.moving_minor_cycle)
-                            headerFlagStore(h, header_minor_survivor, true, .release);
                         cycle_survived_cells += 1;
                         cycle_survived_bytes += total;
-                        const young_edge = headerFlagLoad(h, header_young_edge, .monotonic);
-                        if (young_edge) headerFlagStore(h, header_young_edge, false, .monotonic);
+                        const flags = @atomicLoad(u8, &h.flags, .monotonic);
+                        const young_edge = (flags & header_young_edge) != 0;
                         const next_age = h.age + 1;
-                        if (!minor or next_age >= self.tenuring_age) {
-                            headerFlagStore(h, header_young, false, .release);
+                        const promote = !minor or next_age >= self.tenuring_age;
+                        const set_survivor = minor and self.moving_minor_cycle;
+                        if (!self.parallel) {
+                            var updated = flags & ~header_young_edge;
+                            if (set_survivor) updated |= header_minor_survivor;
+                            if (promote) {
+                                updated &= ~header_young;
+                            } else {
+                                updated &= ~header_marked;
+                            }
+                            h.flags = updated;
+                        } else {
+                            var clear_mask: u8 = if (young_edge) header_young_edge else 0;
+                            if (promote) clear_mask |= header_young else clear_mask |= header_marked;
+                            if (clear_mask != 0) _ = @atomicRmw(u8, &h.flags, .And, ~clear_mask, .release);
+                            if (set_survivor) _ = @atomicRmw(u8, &h.flags, .Or, header_minor_survivor, .release);
+                        }
+                        if (promote) {
                             h.age = tenured_age;
                             // A promoted cell needs a card only while it still
                             // refers to a cell this cycle kept young, or when the
@@ -2852,8 +2867,6 @@ pub fn Heap(comptime Binding: type) type {
                             h.age = next_age;
                             cycle_retained_young_cells += 1;
                             cycle_retained_young_bytes += total;
-                            // Leave the nursery white for the next minor.
-                            headerFlagStore(h, header_marked, false, .monotonic);
                         }
                     }
                     prev = h;
