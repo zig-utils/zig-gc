@@ -378,6 +378,9 @@ pub fn Heap(comptime Binding: type) type {
             active: std.atomic.Value(usize) = .init(0),
             live_cells: std.atomic.Value(usize) = .init(0),
             live_bytes: std.atomic.Value(usize) = .init(0),
+            young_lock: std.atomic.Value(u32) = .init(0),
+            young_head: ?*Header = null,
+            young_tail: ?*Header = null,
         };
 
         // Keep independent mutator counters on separate cache lines. The
@@ -417,6 +420,10 @@ pub fn Heap(comptime Binding: type) type {
         ctx: *Binding,
         /// Intrusive singly-linked list of every live cell (sweep walks it).
         all: ?*Header = null,
+        /// Intrusive young-only list used when `ownedCellIterator` replaces
+        /// `all`, keeping minor whiten/weak/sweep strictly O(young) instead of
+        /// scanning every old cell in owned storage.
+        young_all: ?*Header = null,
         /// Exact live-payload index for broad "maybe managed" barrier/root
         /// inputs. The all-list remains authoritative; this map is a fast path
         /// maintained under `alloc_lock` alongside `all`. If it ever cannot grow,
@@ -1079,17 +1086,22 @@ pub fn Heap(comptime Binding: type) type {
             var promoted_cells: usize = 0;
             var promoted_bytes: usize = 0;
             const owned_enumeration = self.bindingEnumeratesOwnedCells();
-            var it = self.cellIterator();
-            while (it.next()) |h| {
-                if (!headerFlagLoad(h, header_young, .monotonic)) {
-                    if (owned_enumeration) continue;
-                    break;
-                }
-                headerFlagStore(h, header_young, false, .release);
+            var cursor = if (owned_enumeration) self.young_all else self.all;
+            while (cursor) |h| {
+                const next = h.next;
+                if (next) |nxt| @prefetch(nxt, .{ .rw = .read, .locality = 0 });
+                if (!headerFlagLoad(h, header_young, .monotonic)) break;
+                if (self.parallel)
+                    headerFlagStore(h, header_young, false, .release)
+                else
+                    headerFlagClearPlain(h, header_young);
                 h.age = tenured_age;
+                if (owned_enumeration) h.next = null;
                 promoted_cells += 1;
                 promoted_bytes += header_stride + headerPayloadSize(h);
+                cursor = next;
             }
+            if (owned_enumeration) self.young_all = null;
             std.debug.assert(promoted_cells == self.young_cells);
             std.debug.assert(promoted_bytes == self.young_bytes);
             self.young_cells = 0;
@@ -1220,7 +1232,21 @@ pub fn Heap(comptime Binding: type) type {
             }
         }
 
-        fn finishShardedPublication(self: *Self, shard: *PublicationShard, count: usize, bytes: usize) void {
+        fn finishShardedPublication(
+            self: *Self,
+            shard: *PublicationShard,
+            count: usize,
+            bytes: usize,
+            young_head: ?*Header,
+            young_tail: ?*Header,
+        ) void {
+            if (young_head) |head| {
+                spinLockAcquire(&shard.young_lock);
+                young_tail.?.next = shard.young_head;
+                shard.young_head = head;
+                if (shard.young_tail == null) shard.young_tail = young_tail;
+                spinLockRelease(&shard.young_lock);
+            }
             _ = shard.live_cells.fetchAdd(count, .monotonic);
             _ = shard.live_bytes.fetchAdd(bytes, .monotonic);
             if (builtin.is_test) _ = self.sharded_publications_for_testing.fetchAdd(1, .monotonic);
@@ -1262,6 +1288,12 @@ pub fn Heap(comptime Binding: type) type {
                 }
                 const cells = shard.live_cells.swap(0, .acq_rel);
                 const bytes = shard.live_bytes.swap(0, .acq_rel);
+                if (shard.young_head) |head| {
+                    shard.young_tail.?.next = self.young_all;
+                    self.young_all = head;
+                    shard.young_head = null;
+                    shard.young_tail = null;
+                }
                 self.live_cells += cells;
                 self.bytes_live += bytes;
                 if (self.isNurseryEnabled()) {
@@ -1364,11 +1396,18 @@ pub fn Heap(comptime Binding: type) type {
         /// buffer it points into. Call only with marks still valid (before sweep).
         pub fn isLive(self: *Self, p: ?*anyopaque) bool {
             const ptr = p orelse return false;
+            const h = headerOf(ptr);
+            std.debug.assert(h.magic == header_magic);
+            const raw = @atomicLoad(u8, &h.flags, .monotonic);
             if (self.collection_kind == .minor) {
-                if (!headerFlagLoad(headerOf(ptr), header_young, .monotonic)) return true;
-                self.weak_probe_young = true;
+                if ((raw & header_young) == 0) return true;
+                const live = (raw & header_marked) != 0;
+                // Only a surviving young referent that remains young after this
+                // cycle needs its weak container to retain a remembered card.
+                if (live and h.age +| 1 < self.tenuring_age) self.weak_probe_young = true;
+                return live;
             }
-            return headerFlagLoad(headerOf(ptr), header_marked, .monotonic); // vs concurrent claimMark CAS
+            return (raw & header_marked) != 0; // vs concurrent claimMark CAS
         }
 
         fn headerForInteriorAddress(self: *Self, address: usize) ?*Header {
@@ -1475,10 +1514,10 @@ pub fn Heap(comptime Binding: type) type {
             h.magic = header_magic;
             h.stable_id = allocateStableCellId();
             const owned_enumeration = self.bindingEnumeratesOwnedCells();
-            h.next = if (owned_enumeration) null else self.all;
+            const nursery = self.isNurseryEnabled();
+            h.next = if (owned_enumeration) (if (nursery) self.young_all else null) else self.all;
             h.size = @intCast(@sizeOf(T));
             h.kind = kind;
-            const nursery = self.isNurseryEnabled();
             @atomicStore(u8, &h.flags, (if (born_grey) header_marked else 0) |
                 (if (nursery) header_young else 0), .release);
             h.age = if (nursery) 0 else tenured_age;
@@ -1486,7 +1525,11 @@ pub fn Heap(comptime Binding: type) type {
             // initialized. Publish only after every field is complete so its
             // classifier's synchronization makes later header reads race-free.
             if (publish_binding) self.bindingPublishCellAllocation(h, total);
-            if (!owned_enumeration) self.all = h;
+            if (owned_enumeration) {
+                if (nursery) self.young_all = h;
+            } else {
+                self.all = h;
+            }
             self.indexPayloadLocked(h);
             self.live_cells += 1;
             self.bytes_live += total;
@@ -1608,22 +1651,29 @@ pub fn Heap(comptime Binding: type) type {
             if (owned_fast_path) {
                 if (self.beginShardedPublication(nursery_snapshot)) |shard| {
                     const id_base = allocateStableCellIdRange(out.len);
+                    var young_head: ?*Header = null;
+                    var young_tail: ?*Header = null;
                     for (out, 0..) |payload, i| {
                         const h = headerOf(payload);
                         h.magic = header_magic;
                         h.stable_id = .init(id_base + i);
-                        h.next = null;
+                        h.next = if (nursery_snapshot) young_head else null;
                         h.size = @intCast(@sizeOf(T));
                         h.kind = kind;
                         @atomicStore(u8, &h.flags, if (nursery_snapshot) header_young else 0, .release);
                         h.age = if (nursery_snapshot) 0 else tenured_age;
+                        if (nursery_snapshot) {
+                            if (young_tail == null) young_tail = h;
+                            young_head = h;
+                        }
                     }
                     const raw: []*anyopaque = @as([*]*anyopaque, @ptrCast(out.ptr))[0..out.len];
                     self.bindingPublishCellAllocationBatch(raw, total, header_stride);
-                    self.finishShardedPublication(shard, out.len, total * out.len);
+                    self.finishShardedPublication(shard, out.len, total * out.len, young_head, young_tail);
                     return out.len;
                 }
             }
+            const chain_headers = !owned_enumeration or nursery_snapshot;
             var private_head: ?*Header = null;
             var private_tail: ?*Header = null;
             if (owned_fast_path and !self.marking.load(.acquire)) {
@@ -1632,12 +1682,12 @@ pub fn Heap(comptime Binding: type) type {
                     const h = headerOf(payload);
                     h.magic = header_magic;
                     h.stable_id = .init(id_base + i);
-                    h.next = if (owned_enumeration) null else private_head;
+                    h.next = if (chain_headers) private_head else null;
                     h.size = @intCast(@sizeOf(T));
                     h.kind = kind;
                     @atomicStore(u8, &h.flags, if (nursery_snapshot) header_young else 0, .release);
                     h.age = if (nursery_snapshot) 0 else tenured_age;
-                    if (!owned_enumeration) {
+                    if (chain_headers) {
                         if (private_tail == null) private_tail = h;
                         private_head = h;
                     }
@@ -1646,7 +1696,12 @@ pub fn Heap(comptime Binding: type) type {
 
             if (self.syncAllocMetadata()) self.lockAlloc();
             if (owned_fast_path and !self.marking.load(.acquire) and self.isNurseryEnabled() == nursery_snapshot) {
-                if (!owned_enumeration) {
+                if (owned_enumeration) {
+                    if (nursery_snapshot) {
+                        private_tail.?.next = self.young_all;
+                        self.young_all = private_head;
+                    }
+                } else {
                     private_tail.?.next = self.all;
                     self.all = private_head;
                 }
@@ -2127,9 +2182,7 @@ pub fn Heap(comptime Binding: type) type {
             if (selection == .minor_survivor) self.rewriteRememberedAfterRelocation(&visitor);
             for (records.items) |*record| record.state = .rewritten;
 
-            // Repair the generic intrusive list before freeing any old header.
-            // Owned-storage bindings enumerate their own publication bitmaps and
-            // keep `all == null`, so this loop is empty for that fast path.
+            // Repair the intrusive list(s) before freeing any old header.
             var old_cursor = self.all;
             while (old_cursor) |old_header| {
                 const old_next = old_header.next;
@@ -2142,6 +2195,19 @@ pub fn Heap(comptime Binding: type) type {
                 old_cursor = old_next;
             }
             if (self.all) |old_head| self.all = headerOf(visitor.resolve(payloadOf(old_head)));
+
+            var old_young_cursor = self.young_all;
+            while (old_young_cursor) |old_header| {
+                const old_next = old_header.next;
+                const current_payload = visitor.resolve(payloadOf(old_header));
+                const current_header = headerOf(current_payload);
+                current_header.next = if (old_next) |next|
+                    headerOf(visitor.resolve(payloadOf(next)))
+                else
+                    null;
+                old_young_cursor = old_next;
+            }
+            if (self.young_all) |old_head| self.young_all = headerOf(visitor.resolve(payloadOf(old_head)));
 
             for (records.items) |record| {
                 const old_header = headerOf(record.old_payload);
@@ -2244,10 +2310,10 @@ pub fn Heap(comptime Binding: type) type {
             var old_head: ?*Header = null;
             if (owned_enumeration) {
                 if (!self.young_marks_clear) {
-                    var cells = self.cellIterator();
-                    while (cells.next()) |h| {
-                        if ((h.flags & header_young) != 0)
-                            headerFlagClearPlain(h, header_marked);
+                    var young = self.young_all;
+                    while (young) |h| : (young = h.next) {
+                        if (h.next) |nxt| @prefetch(nxt, .{ .rw = .read, .locality = 0 });
+                        headerFlagClearPlain(h, header_marked);
                     }
                 }
             } else if (!self.young_marks_clear or
@@ -2257,6 +2323,7 @@ pub fn Heap(comptime Binding: type) type {
                 old_head = self.all;
                 while (old_head) |h| {
                     if ((h.flags & header_young) == 0) break;
+                    if (h.next) |nxt| @prefetch(nxt, .{ .rw = .read, .locality = 0 });
                     if (!self.young_marks_clear) headerFlagClearPlain(h, header_marked);
                     old_head = h.next;
                 }
@@ -2391,15 +2458,12 @@ pub fn Heap(comptime Binding: type) type {
         }
 
         /// Debug check of the `young_marks_clear` invariant, over the young
-        /// prefix (or every owned cell) that the skipped pass used to whiten.
+        /// prefix (`young_all` for owned-enumeration bindings, `all` prefix otherwise).
         fn assertYoungMarksClear(self: *Self) void {
             const owned_enumeration = self.bindingEnumeratesOwnedCells();
-            var cells = self.cellIterator();
-            while (cells.next()) |h| {
-                if (!headerFlagLoad(h, header_young, .monotonic)) {
-                    if (owned_enumeration) continue;
-                    break;
-                }
+            var cursor = if (owned_enumeration) self.young_all else self.all;
+            while (cursor) |h| : (cursor = h.next) {
+                if (!headerFlagLoad(h, header_young, .monotonic)) break;
                 std.debug.assert(!headerFlagLoad(h, header_marked, .monotonic));
             }
         }
@@ -2803,12 +2867,7 @@ pub fn Heap(comptime Binding: type) type {
         fn sweepPhaseLocked(self: *Self, v: anytype) bool {
             const minor = self.collection_kind == .minor;
             const owned_enumeration = self.bindingEnumeratesOwnedCells();
-            // The intrusive list keeps every young cell ahead of every old one,
-            // so a minor cycle reaches each cell its weak passes must process
-            // through that young prefix plus the remembered owners. Walking
-            // the old suffix (the whole heap) only to skip it dominated nursery
-            // pauses in allocation-heavy scripts with weak state.
-            const young_prefix = minor and !owned_enumeration;
+            const young_list_head = if (owned_enumeration) self.young_all else self.all;
             // A binding can conservatively prove that it has never published
             // weak semantic state. In that common case all three passes below
             // are empty, and avoiding their all-list walks is material for
@@ -2822,8 +2881,8 @@ pub fn Heap(comptime Binding: type) type {
                 if (@hasDecl(Binding, "traceEphemeron")) {
                     while (true) {
                         const before = self.marked_count;
-                        if (young_prefix) {
-                            var young = self.all;
+                        if (minor) {
+                            var young = young_list_head;
                             while (young) |h| : (young = h.next) {
                                 if (!headerFlagLoad(h, header_young, .monotonic)) break;
                                 if (headerFlagLoad(h, header_marked, .monotonic)) self.traceEphemeronOf(v, h);
@@ -2875,8 +2934,8 @@ pub fn Heap(comptime Binding: type) type {
                 if (@hasDecl(Binding, "afterWeakRoots")) Binding.afterWeakRoots(self.ctx);
 
                 if (@hasDecl(Binding, "afterWeak")) {
-                    if (young_prefix) {
-                        var young = self.all;
+                    if (minor) {
+                        var young = young_list_head;
                         while (young) |h| : (young = h.next) {
                             if (!headerFlagLoad(h, header_young, .monotonic)) break;
                             if (headerFlagLoad(h, header_marked, .monotonic)) self.afterWeakOf(h);
@@ -2917,21 +2976,27 @@ pub fn Heap(comptime Binding: type) type {
             var cycle_promoted_bytes: usize = 0;
             var release_cache: if (@hasDecl(Binding, "freeCellStorageBatch")) ReleaseBatchCache else void =
                 if (@hasDecl(Binding, "freeCellStorageBatch")) .{} else {};
+            // For minor sweeps under `owned_enumeration`, walk ONLY the
+            // intrusive `young_all` chain instead of enumerating every old cell.
+            const walk_young_all = minor and owned_enumeration;
             var prev: ?*Header = null;
-            var cells = self.cellIterator();
-            while (cells.next()) |h| {
+            var young_cursor: ?*Header = if (walk_young_all) self.young_all else null;
+            var cells = if (walk_young_all) CellIterator{ .heap = self, .intrusive = null } else self.cellIterator();
+            while (if (walk_young_all) blk: {
+                const cur = young_cursor;
+                if (cur) |c| young_cursor = c.next;
+                break :blk cur;
+            } else cells.next()) |h| {
                 const next = h.next;
-                if (!owned_enumeration) {
+                if (!owned_enumeration or walk_young_all) {
                     if (next) |nxt| @prefetch(nxt, .{ .rw = .read, .locality = 0 });
                 }
                 const young = headerFlagLoad(h, header_young, .monotonic);
-                if (minor and !young) {
-                    if (owned_enumeration) continue;
-                    break;
-                }
+                if (minor and !young) break;
                 const total = header_stride + headerPayloadSize(h);
                 if (minor and young) cycle_young_bytes += total;
                 if (headerFlagLoad(h, header_marked, .monotonic)) {
+                    var unlink_from_young_all = false;
                     if (young) {
                         cycle_survived_cells += 1;
                         cycle_survived_bytes += total;
@@ -2957,6 +3022,10 @@ pub fn Heap(comptime Binding: type) type {
                         }
                         if (promote) {
                             h.age = tenured_age;
+                            if (owned_enumeration) {
+                                h.next = null;
+                                unlink_from_young_all = true;
+                            }
                             // A promoted cell needs a card only while it still
                             // refers to a cell this cycle kept young, or when the
                             // binding cannot barrier its kind.
@@ -2969,7 +3038,11 @@ pub fn Heap(comptime Binding: type) type {
                             cycle_retained_young_bytes += total;
                         }
                     }
-                    prev = h;
+                    if (walk_young_all and unlink_from_young_all) {
+                        if (prev) |p| p.next = next else self.young_all = next;
+                    } else {
+                        prev = h;
+                    }
                 } else {
                     // Stop owned classifiers from returning this slot before
                     // finalization clears side state or its header is reused.
@@ -2980,7 +3053,9 @@ pub fn Heap(comptime Binding: type) type {
                     // witness before returning storage so a stale payload cannot
                     // pass the optional ownership hook.
                     h.magic = 0;
-                    if (!owned_enumeration) {
+                    if (walk_young_all) {
+                        if (prev) |p| p.next = next else self.young_all = next;
+                    } else if (!owned_enumeration) {
                         if (prev) |p| p.next = next else self.all = next;
                     }
                     cycle_reclaimed_cells += 1;
@@ -3014,6 +3089,7 @@ pub fn Heap(comptime Binding: type) type {
             // explicitly tenures every survivor and resets the frontier.
             self.young_cells = if (minor) cycle_retained_young_cells else 0;
             self.young_bytes = if (minor) cycle_retained_young_bytes else 0;
+            if (!minor and owned_enumeration) self.young_all = null;
 
             self.collections += 1;
             self.promoted_cells += cycle_promoted_cells;
@@ -3155,6 +3231,7 @@ pub fn Heap(comptime Binding: type) type {
             if (free_cell_storage and @hasDecl(Binding, "freeCellStorageBatch"))
                 release_cache.flushAll(self.ctx);
             self.all = null;
+            self.young_all = null;
             self.addr_index_built = false;
             self.young_marks_clear = true;
             self.payload_index.deinit(self.backing);
