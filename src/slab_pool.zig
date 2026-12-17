@@ -18,7 +18,7 @@ pub const SlabPool = struct {
     const chunk_alignment: std.mem.Alignment = std.mem.Alignment.fromByteUnits(chunk_size);
 
     pub const size_classes = [_]usize{
-        32,  48,  64,  80,  96,  112, 128, 160,
+        32,  48,  64,  80,  96,  112, 128,  160,
         192, 256, 320, 384, 512, 768, 1024,
     };
     pub const max_slab_bytes: usize = size_classes[size_classes.len - 1];
@@ -182,7 +182,8 @@ pub const SlabPool = struct {
         var cursor = self.all_chunks;
         while (cursor) |chunk| {
             const next = chunk.next_all;
-            self.backing.free(chunk.data[0..chunk_size]);
+            const raw: []align(chunk_size) u8 = chunk.data[0..chunk_size];
+            self.backing.free(raw);
             self.backing.destroy(chunk);
             cursor = next;
         }
@@ -275,7 +276,8 @@ pub const SlabPool = struct {
         _ = self.chunk_map.remove(@intFromPtr(chunk.data));
         self.class_chunk_counts[ci] -= 1;
         self.chunk_count -= 1;
-        self.backing.free(chunk.data[0..chunk_size]);
+        const raw: []align(chunk_size) u8 = chunk.data[0..chunk_size];
+        self.backing.free(raw);
         self.backing.destroy(chunk);
     }
 
