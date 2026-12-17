@@ -4957,34 +4957,50 @@ pub fn Heap(comptime Binding: type) type {
             return true;
         }
 
-        /// The sweep tail proper, assuming `alloc_lock` is already held under
-        /// `parallel` (the parallel finish holds it across its born-empty check
-        /// and the sweep so no cell is born in between).
-        fn sweepPhaseLocked(self: *Self, v: anytype) bool {
-            const minor = self.collection_kind == .minor;
-            const owned_enumeration = self.bindingEnumeratesOwnedCells();
-            if (!self.runWeakAndEphemeronPass(v)) return false;
+        const SweepCounts = struct {
+            young_bytes: usize = 0,
+            reclaimed_young_bytes: usize = 0,
+            reclaimed_cells: usize = 0,
+            reclaimed_bytes: usize = 0,
+            survived_cells: usize = 0,
+            survived_bytes: usize = 0,
+            retained_young_cells: usize = 0,
+            retained_young_bytes: usize = 0,
+            promoted_cells: usize = 0,
+            promoted_bytes: usize = 0,
+        };
 
-            // 4. sweep the white cells.
-            if (minor and self.moving_minor_cycle) {
-                self.minor_survivors.clearRetainingCapacity();
-                // Preserve any `minor_survivors_complete = false` set when
-                // `minor_retired_owners` failed to grow during pruning.
+        fn sweepLoopComptime(self: *Self, comptime minor: bool, comptime parallel_mode: bool, owned_enumeration: bool) SweepCounts {
+            var counts = SweepCounts{};
+            if (comptime !minor and !parallel_mode) {
+                // Fast path: 100% of live cells survived and none are young —
+                // skip all dead-cell, promotion, and size bookkeeping and clear
+                // `header_marked` in a minimal tight loop.
+                if (self.marked_count == self.live_cells and self.young_cells == 0) {
+                    if (!owned_enumeration) {
+                        var cur = self.all;
+                        while (cur) |h| {
+                            const next = h.next;
+                            if (next) |n1| {
+                                if (n1.next) |n2| @prefetch(n2, .{ .rw = .write, .locality = 0 });
+                            }
+                            if (debug_build) std.debug.assert((h.flags & header_marked) != 0);
+                            h.flags &= ~header_marked;
+                            cur = next;
+                        }
+                    } else {
+                        var cells = self.cellIterator();
+                        while (cells.next()) |h| {
+                            if (debug_build) std.debug.assert((h.flags & header_marked) != 0);
+                            h.flags &= ~header_marked;
+                        }
+                    }
+                    return counts;
+                }
             }
-            var cycle_young_bytes: usize = 0;
-            var cycle_reclaimed_young_bytes: usize = 0;
-            var cycle_reclaimed_cells: usize = 0;
-            var cycle_reclaimed_bytes: usize = 0;
-            var cycle_survived_cells: usize = 0;
-            var cycle_survived_bytes: usize = 0;
-            var cycle_retained_young_cells: usize = 0;
-            var cycle_retained_young_bytes: usize = 0;
-            var cycle_promoted_cells: usize = 0;
-            var cycle_promoted_bytes: usize = 0;
+
             var release_cache: if (@hasDecl(Binding, "freeCellStorageBatch")) ReleaseBatchCache else void =
                 if (@hasDecl(Binding, "freeCellStorageBatch")) .{} else {};
-            // For minor sweeps under `owned_enumeration`, walk ONLY the
-            // intrusive `young_all` chain instead of enumerating every old cell.
             const walk_young_all = minor and owned_enumeration;
             var prev: ?*Header = null;
             var young_cursor: ?*Header = if (walk_young_all) self.young_all else null;
@@ -4998,16 +5014,18 @@ pub fn Heap(comptime Binding: type) type {
                 if (!owned_enumeration or walk_young_all) {
                     if (next) |nxt| @prefetch(nxt, .{ .rw = .read, .locality = 0 });
                 }
-                const young = headerFlagLoad(h, header_young, .monotonic);
-                if (minor and !young) break;
-                const total = header_stride + headerPayloadSize(h);
-                if (minor and young) cycle_young_bytes += total;
-                if (headerFlagLoad(h, header_marked, .monotonic)) {
+                const flags = if (comptime parallel_mode) @atomicLoad(u8, &h.flags, .monotonic) else h.flags;
+                const young = (flags & header_young) != 0;
+                if (comptime minor) {
+                    if (!young) break;
+                }
+                if ((flags & header_marked) != 0) {
                     var unlink_from_young_all = false;
                     if (young) {
-                        cycle_survived_cells += 1;
-                        cycle_survived_bytes += total;
-                        const flags = @atomicLoad(u8, &h.flags, .monotonic);
+                        const total = header_stride + headerPayloadSize(h);
+                        if (comptime minor) counts.young_bytes += total;
+                        counts.survived_cells += 1;
+                        counts.survived_bytes += total;
                         const young_edge = (flags & header_young_edge) != 0;
                         const next_age = h.age + 1;
                         const promote = !minor or next_age >= self.tenuring_age;
@@ -5017,7 +5035,7 @@ pub fn Heap(comptime Binding: type) type {
                                 self.minor_survivors_complete = false;
                             };
                         }
-                        if (!self.parallel) {
+                        if (comptime !parallel_mode) {
                             var updated = flags & ~(header_young_edge | header_marked);
                             if (set_survivor) updated |= header_minor_survivor;
                             if (promote) updated &= ~header_young;
@@ -5034,20 +5052,17 @@ pub fn Heap(comptime Binding: type) type {
                                 h.next = null;
                                 unlink_from_young_all = true;
                             }
-                            // A promoted cell needs a card only while it still
-                            // refers to a cell this cycle kept young, or when the
-                            // binding cannot barrier its kind.
                             if (minor and !isLeafKind(h.kind) and (young_edge or traceOldOnMinorKind(h.kind)))
                                 self.rememberOwner(h);
-                            cycle_promoted_cells += 1;
-                            cycle_promoted_bytes += total;
+                            counts.promoted_cells += 1;
+                            counts.promoted_bytes += total;
                         } else {
                             h.age = next_age;
-                            cycle_retained_young_cells += 1;
-                            cycle_retained_young_bytes += total;
+                            counts.retained_young_cells += 1;
+                            counts.retained_young_bytes += total;
                         }
-                    } else if (!self.parallel) {
-                        headerFlagClearPlain(h, header_marked);
+                    } else if (comptime !parallel_mode) {
+                        h.flags = flags & ~header_marked;
                     }
                     if (walk_young_all and unlink_from_young_all) {
                         if (prev) |p| p.next = next else self.young_all = next;
@@ -5055,25 +5070,22 @@ pub fn Heap(comptime Binding: type) type {
                         prev = h;
                     }
                 } else {
+                    const total = header_stride + headerPayloadSize(h);
+                    if (comptime minor) counts.young_bytes += total;
                     // Stop owned classifiers from returning this slot before
                     // finalization clears side state or its header is reused.
                     self.bindingUnpublishCellAllocation(h, total);
                     if (bindingNeedsFinalize(h.kind)) Binding.finalize(self.ctx, payloadOf(h), h.kind);
                     self.unindexPayloadLocked(h);
-                    // Slab ownership outlives a freed slot. Clear the live-cell
-                    // witness before returning storage so a stale payload cannot
-                    // pass the optional ownership hook.
                     h.magic = 0;
                     if (walk_young_all) {
                         if (prev) |p| p.next = next else self.young_all = next;
                     } else if (!owned_enumeration) {
                         if (prev) |p| p.next = next else self.all = next;
                     }
-                    cycle_reclaimed_cells += 1;
-                    cycle_reclaimed_bytes += total;
-                    if (young) {
-                        cycle_reclaimed_young_bytes += total;
-                    }
+                    counts.reclaimed_cells += 1;
+                    counts.reclaimed_bytes += total;
+                    if (young) counts.reclaimed_young_bytes += total;
                     if (@hasDecl(Binding, "freeCellStorageBatch")) {
                         release_cache.push(self.ctx, total, h);
                     } else {
@@ -5084,41 +5096,68 @@ pub fn Heap(comptime Binding: type) type {
             }
             if (@hasDecl(Binding, "freeCellStorageBatch"))
                 release_cache.flushAll(self.ctx);
+            return counts;
+        }
+
+        /// The sweep tail proper, assuming `alloc_lock` is already held under
+        /// `parallel` (the parallel finish holds it across its born-empty check
+        /// and the sweep so no cell is born in between).
+        fn sweepPhaseLocked(self: *Self, v: anytype) bool {
+            const minor = self.collection_kind == .minor;
+            const owned_enumeration = self.bindingEnumeratesOwnedCells();
+            if (!self.runWeakAndEphemeronPass(v)) return false;
+
+            // 4. sweep the white cells.
+            if (minor and self.moving_minor_cycle) {
+                self.minor_survivors.clearRetainingCapacity();
+                // Preserve any `minor_survivors_complete = false` set when
+                // `minor_retired_owners` failed to grow during pruning.
+            }
+            const counts = if (minor)
+                (if (self.parallel)
+                    self.sweepLoopComptime(true, true, owned_enumeration)
+                else
+                    self.sweepLoopComptime(true, false, owned_enumeration))
+            else
+                (if (self.parallel)
+                    self.sweepLoopComptime(false, true, owned_enumeration)
+                else
+                    self.sweepLoopComptime(false, false, owned_enumeration));
 
             // Binding calls inside the sweep can otherwise force these hot
             // heap fields to be reloaded and stored for every dead cell. The
             // list/header mutations remain immediate; publish their exact
             // aggregate accounting after every finalizer and backing release
             // has completed.
-            std.debug.assert(self.live_cells >= cycle_reclaimed_cells);
-            std.debug.assert(self.bytes_live >= cycle_reclaimed_bytes);
-            self.live_cells -= cycle_reclaimed_cells;
-            self.bytes_live -= cycle_reclaimed_bytes;
-            self.total_reclaimed_cells +|= cycle_reclaimed_cells;
-            self.total_reclaimed_bytes +|= cycle_reclaimed_bytes;
+            std.debug.assert(self.live_cells >= counts.reclaimed_cells);
+            std.debug.assert(self.bytes_live >= counts.reclaimed_bytes);
+            self.live_cells -= counts.reclaimed_cells;
+            self.bytes_live -= counts.reclaimed_bytes;
+            self.total_reclaimed_cells +|= counts.reclaimed_cells;
+            self.total_reclaimed_bytes +|= counts.reclaimed_bytes;
             if (self.live_cells == 0) self.payload_index_complete = true;
             // Every collection kind traverses the complete young prefix. A
             // minor retains sub-threshold survivors in that prefix; a full
             // explicitly tenures every survivor and resets the frontier.
-            self.young_cells = if (minor) cycle_retained_young_cells else 0;
-            self.young_bytes = if (minor) cycle_retained_young_bytes else 0;
+            self.young_cells = if (minor) counts.retained_young_cells else 0;
+            self.young_bytes = if (minor) counts.retained_young_bytes else 0;
             if (!minor and owned_enumeration) self.young_all = null;
 
             self.collections += 1;
-            self.promoted_cells += cycle_promoted_cells;
-            self.promoted_bytes += cycle_promoted_bytes;
+            self.promoted_cells += counts.promoted_cells;
+            self.promoted_bytes += counts.promoted_bytes;
             if (minor) {
                 self.minor_collections += 1;
-                self.last_minor_young_bytes = cycle_young_bytes;
-                self.last_minor_reclaimed_bytes = cycle_reclaimed_young_bytes;
-                self.last_minor_survived_cells = cycle_survived_cells;
-                self.last_minor_survived_bytes = cycle_survived_bytes;
-                self.last_minor_promoted_bytes = cycle_promoted_bytes;
-                self.total_minor_young_bytes +|= cycle_young_bytes;
-                self.total_minor_reclaimed_bytes +|= cycle_reclaimed_young_bytes;
-                self.total_minor_survived_bytes +|= cycle_survived_bytes;
-                self.total_minor_promoted_bytes +|= cycle_promoted_bytes;
-                self.nursery_threshold_bytes = self.nextNurseryThreshold(cycle_young_bytes, cycle_survived_bytes);
+                self.last_minor_young_bytes = counts.young_bytes;
+                self.last_minor_reclaimed_bytes = counts.reclaimed_young_bytes;
+                self.last_minor_survived_cells = counts.survived_cells;
+                self.last_minor_survived_bytes = counts.survived_bytes;
+                self.last_minor_promoted_bytes = counts.promoted_bytes;
+                self.total_minor_young_bytes +|= counts.young_bytes;
+                self.total_minor_reclaimed_bytes +|= counts.reclaimed_young_bytes;
+                self.total_minor_survived_bytes +|= counts.survived_bytes;
+                self.total_minor_promoted_bytes +|= counts.promoted_bytes;
+                self.nursery_threshold_bytes = self.nextNurseryThreshold(counts.young_bytes, counts.survived_bytes);
             } else {
                 self.full_collections += 1;
                 self.last_full_collection_bytes = self.bytes_live;
