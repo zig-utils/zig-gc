@@ -350,6 +350,14 @@ pub fn Heap(comptime Binding: type) type {
         ctx: *Binding,
         /// Intrusive singly-linked list of every live cell (sweep walks it).
         all: ?*Header = null,
+        /// Incremental sweep state (single-mutator full collections only):
+        /// `sweep_cursor` holds the remaining unswept cells detached from
+        /// `all`, while surviving old cells accumulate into
+        /// `sweep_survivors_head..tail` and newly allocated cells land in `all`.
+        sweeping: bool = false,
+        sweep_cursor: ?*Header = null,
+        sweep_survivors_head: ?*Header = null,
+        sweep_survivors_tail: ?*Header = null,
         /// Intrusive young-only list used when `ownedCellIterator` replaces
         /// `all`, keeping minor whiten/weak/sweep strictly O(young) instead of
         /// scanning every old cell in owned storage.
@@ -976,6 +984,7 @@ pub fn Heap(comptime Binding: type) type {
 
         pub fn setNurseryEnabled(self: *Self, enabled: bool) void {
             std.debug.assert(!self.marking.load(.acquire));
+            self.finishSweeping();
             if (self.parallel) self.lockAlloc();
             defer if (self.parallel) self.unlockAlloc();
             const reopen_shards = self.closeAndFoldPublicationShards();
@@ -1095,6 +1104,10 @@ pub fn Heap(comptime Binding: type) type {
             return self.concurrent.load(.acquire);
         }
 
+        pub fn isSweeping(self: *const Self) bool {
+            return self.sweeping;
+        }
+
         /// Race-safe accounting snapshot for embedders that expose heap usage
         /// or collection telemetry. `live_bytes` includes the collector header
         /// and payload allocation for every currently live cell. The
@@ -1154,6 +1167,7 @@ pub fn Heap(comptime Binding: type) type {
             context: anytype,
             comptime callback: fn (@TypeOf(context), CellEntry) void,
         ) void {
+            self.finishSweeping();
             if (self.syncAllocMetadata()) self.lockAlloc();
             defer if (self.syncAllocMetadata()) self.unlockAlloc();
             const reopen_shards = self.closeAndFoldPublicationShards();
@@ -1176,6 +1190,7 @@ pub fn Heap(comptime Binding: type) type {
         /// Return live cell and byte totals broken down by `Binding.Kind`.
         /// Call at a quiescent boundary.
         pub fn statsByKind(self: *Self) std.EnumArray(Kind, KindStats) {
+            self.finishSweeping();
             var stats = std.EnumArray(Kind, KindStats).initFill(.{});
             if (self.syncAllocMetadata()) self.lockAlloc();
             defer if (self.syncAllocMetadata()) self.unlockAlloc();
@@ -1196,6 +1211,7 @@ pub fn Heap(comptime Binding: type) type {
         /// completeness, and remembered-set flag consistency.
         pub fn verifyHeap(self: *Self) VerifyError!void {
             std.debug.assert(!self.marking.load(.acquire));
+            self.finishSweeping();
             if (self.syncAllocMetadata()) self.lockAlloc();
             defer if (self.syncAllocMetadata()) self.unlockAlloc();
             const reopen_shards = self.closeAndFoldPublicationShards();
@@ -1592,6 +1608,16 @@ pub fn Heap(comptime Binding: type) type {
             var it = self.cellIterator();
             while (it.next()) |h| {
                 if (payloadOf(h) == payload) return h;
+            }
+            if (self.sweeping) {
+                var cur = self.sweep_cursor;
+                while (cur) |h| : (cur = h.next) {
+                    if (payloadOf(h) == payload) return h;
+                }
+                cur = self.sweep_survivors_head;
+                while (cur) |h| : (cur = h.next) {
+                    if (payloadOf(h) == payload) return h;
+                }
             }
             return null;
         }
@@ -2427,6 +2453,7 @@ pub fn Heap(comptime Binding: type) type {
         }
 
         fn startMarkingInternal(self: *Self) void {
+            self.finishSweeping();
             self.beginMarkAttempt();
             self.publishCollectionPhase(.full_prepare_begin);
             self.collection_kind = .full;
@@ -2525,6 +2552,155 @@ pub fn Heap(comptime Binding: type) type {
             self.publishCollectionPhase(.full_post_sweep_end);
         }
 
+        /// Finish marking and begin **incremental sweeping**: rescans roots,
+        /// drains any remaining mark work, runs ephemeron/weak passes (so no
+        /// weak slot can ever dangle), and detaches the old cell list so the
+        /// embedder can reclaim dead cells in bounded `sweepStep(budget)` slices
+        /// while mutators allocate fresh cells into `self.all`.
+        /// Single-mutator only; owned-enumeration bindings complete immediately.
+        pub fn finishMarkingIncrementalSweep(self: *Self) void {
+            std.debug.assert(!self.parallel);
+            std.debug.assert(self.marking.load(.acquire));
+            std.debug.assert(!self.sweeping);
+            var v = VisitorFor(.full_stw){ .heap = self };
+            Binding.traceRoots(self.ctx, &v);
+            while (self.mark_stack.pop()) |h| {
+                if (self.mark_stack.items.len != 0)
+                    @prefetch(self.mark_stack.items[self.mark_stack.items.len - 1], .{ .rw = .read, .locality = 1 });
+                self.noteWeakContainer(h);
+                Binding.trace(payloadOf(h), h.kind, &v);
+            }
+            if (self.mark_overflow.load(.acquire)) self.drainMarkOverflow(&v, false);
+            if (self.markWorkPublicationFailed()) {
+                self.abortMarkAttempt();
+                return;
+            }
+            self.marking.store(false, .release);
+            self.publishCollectionPhase(.full_sweep_begin);
+            if (self.bindingEnumeratesOwnedCells()) {
+                if (!self.sweepPhase(&v)) {
+                    self.abortMarkAttempt();
+                    return;
+                }
+                self.publishCollectionPhase(.full_sweep_end);
+                self.reopenShardedPublication();
+                self.runAfterSweep();
+                self.publishCollectionPhase(.full_post_sweep_end);
+                return;
+            }
+            if (!self.runWeakAndEphemeronPass(&v)) {
+                self.abortMarkAttempt();
+                return;
+            }
+            // Detach the marked-and-weak-cleaned list for stepped reclamation.
+            // Every survivor in `sweep_cursor` will be tenured; reset young
+            // counters so new allocations during incremental sweep track only
+            // the fresh young prefix in `self.all`.
+            self.sweep_cursor = self.all;
+            self.all = null;
+            self.young_cells = 0;
+            self.young_bytes = 0;
+            self.sweep_survivors_head = null;
+            self.sweep_survivors_tail = null;
+            self.sweeping = true;
+            if (self.sweep_cursor == null) _ = self.sweepStep(0);
+        }
+
+        /// Reclaim up to `budget` cells (`0` = drain completely) from an
+        /// in-progress incremental sweep. Returns `true` when the sweep has
+        /// finished (including firing `afterSweep` and phase boundaries).
+        pub fn sweepStep(self: *Self, budget: usize) bool {
+            if (!self.sweeping) return true;
+            var release_cache: if (@hasDecl(Binding, "freeCellStorageBatch")) ReleaseBatchCache else void =
+                if (@hasDecl(Binding, "freeCellStorageBatch")) .{} else {};
+            var processed: usize = 0;
+            var reclaimed_cells: usize = 0;
+            var reclaimed_bytes: usize = 0;
+            var promoted_cells: usize = 0;
+            var promoted_bytes: usize = 0;
+
+            while (self.sweep_cursor) |h| {
+                const next = h.next;
+                if (next) |nxt| @prefetch(nxt, .{ .rw = .read, .locality = 0 });
+                self.sweep_cursor = next;
+                const total = header_stride + headerPayloadSize(h);
+                if (headerFlagLoad(h, header_marked, .monotonic)) {
+                    if ((h.flags & header_young) != 0) {
+                        h.flags &= ~(header_young | header_young_edge);
+                        h.age = tenured_age;
+                        promoted_cells += 1;
+                        promoted_bytes += total;
+                    }
+                    h.next = null;
+                    if (self.sweep_survivors_tail) |tail| {
+                        tail.next = h;
+                    } else {
+                        self.sweep_survivors_head = h;
+                    }
+                    self.sweep_survivors_tail = h;
+                } else {
+                    self.bindingUnpublishCellAllocation(h, total);
+                    Binding.finalize(self.ctx, payloadOf(h), h.kind);
+                    self.unindexPayloadLocked(h);
+                    h.magic = 0;
+                    reclaimed_cells += 1;
+                    reclaimed_bytes += total;
+                    if (@hasDecl(Binding, "freeCellStorageBatch")) {
+                        release_cache.push(self.ctx, total, h);
+                    } else {
+                        const base: [*]align(16) u8 = @ptrCast(@alignCast(h));
+                        self.backing.free(base[0..total]);
+                    }
+                }
+                processed += 1;
+                if (budget != 0 and processed >= budget) break;
+            }
+            if (@hasDecl(Binding, "freeCellStorageBatch"))
+                release_cache.flushAll(self.ctx);
+
+            std.debug.assert(self.live_cells >= reclaimed_cells);
+            std.debug.assert(self.bytes_live >= reclaimed_bytes);
+            self.live_cells -= reclaimed_cells;
+            self.bytes_live -= reclaimed_bytes;
+            self.promoted_cells += promoted_cells;
+            self.promoted_bytes += promoted_bytes;
+
+            if (self.sweep_cursor != null) return false;
+
+            // Splice tenured survivors onto the tail of `self.all` so newly
+            // allocated young cells remain strictly ahead of old cells.
+            if (self.sweep_survivors_head) |surv_head| {
+                if (self.all) |new_head| {
+                    var tail = new_head;
+                    while (tail.next) |nxt| tail = nxt;
+                    tail.next = surv_head;
+                } else {
+                    self.all = surv_head;
+                }
+            }
+            self.sweep_survivors_head = null;
+            self.sweep_survivors_tail = null;
+            self.sweeping = false;
+            if (self.live_cells == 0) self.payload_index_complete = true;
+            self.collections += 1;
+            self.full_collections += 1;
+            self.last_full_collection_bytes = self.bytes_live;
+            self.threshold_bytes = self.nextFullThreshold(self.bytes_live +| self.external_bytes.load(.acquire));
+            self.young_marks_clear = true;
+            self.nursery_force_full.store(false, .release);
+            self.trimCollectorScratch();
+            self.publishCollectionPhase(.full_sweep_end);
+            self.reopenShardedPublication();
+            self.runAfterSweep();
+            self.publishCollectionPhase(.full_post_sweep_end);
+            return true;
+        }
+
+        /// Drain any in-progress incremental sweep to completion.
+        pub fn finishSweeping(self: *Self) void {
+            if (self.sweeping) _ = self.sweepStep(0);
+        }
+
         /// A full stop-the-world cycle: mark from roots, clear dead weak edges,
         /// sweep (finalizing) the white cells. Avoids the redundant second root
         /// scan that incremental `finishMarking` needs after mutator execution.
@@ -2618,6 +2794,7 @@ pub fn Heap(comptime Binding: type) type {
             if (comptime !supports_relocation) return .{ .status = .unsupported };
             std.debug.assert(!self.marking.load(.acquire));
             std.debug.assert(!self.concurrent.load(.acquire));
+            self.finishSweeping();
 
             if (self.parallel) self.lockAlloc();
             defer if (self.parallel) self.unlockAlloc();
@@ -2800,6 +2977,7 @@ pub fn Heap(comptime Binding: type) type {
         fn collectYoungInternal(self: *Self, moving: bool) CompactionResult {
             std.debug.assert(!self.marking.load(.acquire));
             std.debug.assert(!self.concurrent.load(.acquire));
+            self.finishSweeping();
             if (!self.isNurseryEnabled()) return .{ .status = .unsupported };
             if (self.nursery_force_full.load(.acquire)) {
                 self.collect();
@@ -3071,6 +3249,7 @@ pub fn Heap(comptime Binding: type) type {
         /// Requires `parallel`.
         pub fn beginConcurrentMarkParallel(self: *Self) void {
             std.debug.assert(self.parallel);
+            self.finishSweeping();
             self.beginMarkAttempt();
             self.publishCollectionPhase(.full_prepare_begin);
             self.collection_kind = .full;
@@ -3404,18 +3583,10 @@ pub fn Heap(comptime Binding: type) type {
             if (@hasDecl(Binding, "afterSweep")) Binding.afterSweep(self.ctx);
         }
 
-        /// The sweep tail proper, assuming `alloc_lock` is already held under
-        /// `parallel` (the parallel finish holds it across its born-empty check
-        /// and the sweep so no cell is born in between).
-        fn sweepPhaseLocked(self: *Self, v: anytype) bool {
+        fn runWeakAndEphemeronPass(self: *Self, v: anytype) bool {
             const minor = self.collection_kind == .minor;
             const owned_enumeration = self.bindingEnumeratesOwnedCells();
             const young_list_head = if (owned_enumeration) self.young_all else self.all;
-            // A binding can conservatively prove that it has never published
-            // weak semantic state. In that common case all three passes below
-            // are empty, and avoiding their all-list walks is material for
-            // allocation-heavy nursery cycles. Bindings without the hook keep
-            // the original unconditional behavior.
             const has_weak_work = self.bindingHasWeakWork();
             if (has_weak_work) {
                 // 2b. Ephemerons (WeakMap-style edges): if a marked table has a
@@ -3523,6 +3694,16 @@ pub fn Heap(comptime Binding: type) type {
             if (self.collection_kind == .full) self.clearRemembered();
             // Past the last abort point: retire cards this cycle proved clean.
             if (minor) self.pruneRememberedOwnersAfterMinorTrace();
+            return true;
+        }
+
+        /// The sweep tail proper, assuming `alloc_lock` is already held under
+        /// `parallel` (the parallel finish holds it across its born-empty check
+        /// and the sweep so no cell is born in between).
+        fn sweepPhaseLocked(self: *Self, v: anytype) bool {
+            const minor = self.collection_kind == .minor;
+            const owned_enumeration = self.bindingEnumeratesOwnedCells();
+            if (!self.runWeakAndEphemeronPass(v)) return false;
 
             // 4. sweep the white cells.
             if (minor and self.moving_minor_cycle) {
@@ -3790,6 +3971,7 @@ pub fn Heap(comptime Binding: type) type {
         }
 
         fn deinitImpl(self: *Self, free_cell_storage: bool) void {
+            self.finishSweeping();
             _ = self.closeAndFoldPublicationShards();
             var release_cache: if (@hasDecl(Binding, "freeCellStorageBatch")) ReleaseBatchCache else void =
                 if (@hasDecl(Binding, "freeCellStorageBatch")) .{} else {};
