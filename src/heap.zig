@@ -133,6 +133,26 @@ pub fn Heap(comptime Binding: type) type {
             young: bool,
             age: u8,
         };
+        pub const RetainingEdgeKind = enum {
+            root,
+            strong,
+            property,
+            index,
+            variable,
+            internal,
+            conservative,
+            ephemeron,
+        };
+        pub const RetainingStep = struct {
+            cell: CellEntry,
+            edge_kind: RetainingEdgeKind = .strong,
+            edge_name: []const u8 = "",
+            edge_index: usize = 0,
+        };
+        pub const GenerationalEdgeViolation = struct {
+            owner: CellEntry,
+            child: CellEntry,
+        };
         pub const KindStats = struct {
             cells: usize = 0,
             bytes: usize = 0,
@@ -1422,34 +1442,189 @@ pub fn Heap(comptime Binding: type) type {
             };
         }
 
+        inline fn cellEntryOf(h: *Header) CellEntry {
+            return .{
+                .payload = payloadOf(h),
+                .metadata = .{
+                    .id = h.stable_id,
+                    .kind = h.kind,
+                    .size = headerPayloadSize(h),
+                },
+                .young = headerFlagLoad(h, header_young, .acquire),
+                .age = h.age,
+            };
+        }
+
+        /// Quiescent write-barrier audit: walks every un-carded old cell (whose
+        /// kind is neither leaf nor `traceOldOnMinor`) and checks all strong,
+        /// weak, and ephemeron references for any pointer to a young cell that
+        /// is not in `remembered_targets`. Returns the first `(owner, child)`
+        /// violation found, or `null` if every old→young edge is properly carded.
+        pub fn verifyGenerationalEdges(self: *Self) ?GenerationalEdgeViolation {
+            std.debug.assert(!self.marking.load(.acquire));
+            self.finishSweeping();
+            if (!self.isNurseryEnabled()) return null;
+            if (self.syncAllocMetadata()) self.lockAlloc();
+            defer if (self.syncAllocMetadata()) self.unlockAlloc();
+            const reopen_shards = self.closeAndFoldPublicationShards();
+            defer if (reopen_shards) self.reopenShardedPublication();
+            if (self.young_cells == 0) return null;
+
+            const EdgeCheckVisitor = struct {
+                const V = @This();
+                heap: *Self,
+                owner: *Header,
+                violation: ?GenerationalEdgeViolation = null,
+                oom: bool = false,
+                young_edge: bool = false,
+
+                inline fn checkHeader(v: *V, child: *Header) void {
+                    if (v.violation != null) return;
+                    const cflags = @atomicLoad(u8, &child.flags, .acquire);
+                    if ((cflags & header_young) != 0 and (cflags & header_remembered_target) == 0) {
+                        v.violation = .{
+                            .owner = cellEntryOf(v.owner),
+                            .child = cellEntryOf(child),
+                        };
+                    }
+                }
+
+                pub fn mark(v: *V, cell: ?*anyopaque) void {
+                    const p = cell orelse return;
+                    v.markNonNull(p);
+                }
+                pub fn markNonNull(v: *V, cell: *anyopaque) void {
+                    const h = Self.headerOf(cell);
+                    if (h.magic != header_magic) return;
+                    v.checkHeader(h);
+                }
+                pub fn markSlice(v: *V, cells: []const ?*anyopaque) void {
+                    for (cells) |c| v.mark(c);
+                }
+                pub fn markProperty(v: *V, _: []const u8, cell: ?*anyopaque) void {
+                    v.mark(cell);
+                }
+                pub fn markIndex(v: *V, _: usize, cell: ?*anyopaque) void {
+                    v.mark(cell);
+                }
+                pub fn markVariable(v: *V, _: []const u8, cell: ?*anyopaque) void {
+                    v.mark(cell);
+                }
+                pub fn markInternal(v: *V, _: []const u8, cell: ?*anyopaque) void {
+                    v.mark(cell);
+                }
+                pub fn isManaged(v: *V, cell: ?*anyopaque) bool {
+                    const p = cell orelse return false;
+                    const addr = @intFromPtr(p);
+                    if (addr < header_stride or (addr & 15) != 0) return false;
+                    const candidate = Self.headerOf(p);
+                    if (comptime @hasDecl(Binding, "ownsCellAllocation")) {
+                        if (v.heap.bindingOwnsCellAllocation(@ptrCast(candidate)))
+                            return candidate.magic == header_magic;
+                        if (v.heap.bindingAllCellsUseOwnedStorage()) return false;
+                    }
+                    return v.heap.payload_index.contains(addr) or
+                        (!v.heap.payload_index_complete and v.heap.headerForPayloadSlowLocked(p) != null);
+                }
+                pub fn isMarked(_: *V, cell: ?*anyopaque) bool {
+                    const p = cell orelse return false;
+                    const h = Self.headerOf(p);
+                    return h.magic == header_magic;
+                }
+                pub fn markConservativeWord(_: *V, _: usize) void {}
+                pub fn markConservativeWords(_: *V, _: [*]const usize, _: usize) void {}
+                pub fn minorTraceEpoch(_: *V) u64 {
+                    return 0;
+                }
+                pub fn concurrent(_: *V) bool {
+                    return false;
+                }
+                pub fn deferToFinish(_: *V, _: *anyopaque) void {}
+                pub fn markWeak(v: *V, slot: *?*anyopaque) void {
+                    if (slot.*) |target| v.markNonNull(target);
+                }
+                pub fn markWeakAtomic(v: *V, slot: *std.atomic.Value(?*anyopaque)) void {
+                    if (slot.load(.acquire)) |target| v.markNonNull(target);
+                }
+            };
+
+            const check_ephemeron = @hasDecl(Binding, "traceEphemeron") and self.bindingHasWeakWork();
+            var it = self.cellIterator();
+            while (it.next()) |h| {
+                const flags = @atomicLoad(u8, &h.flags, .acquire);
+                if ((flags & header_young) != 0) continue;
+                if ((flags & header_remembered_owner) != 0) continue;
+                if (isLeafKind(h.kind) or traceOldOnMinorKind(h.kind)) continue;
+                var checker = EdgeCheckVisitor{ .heap = self, .owner = h };
+                Binding.trace(payloadOf(h), h.kind, &checker);
+                if (checker.violation) |viol| return viol;
+                if (check_ephemeron) {
+                    const check_this = if (comptime @hasDecl(Binding, "isWeakContainer"))
+                        Binding.isWeakContainer(h.kind)
+                    else
+                        true;
+                    if (check_this) {
+                        Binding.traceEphemeron(self.ctx, payloadOf(h), h.kind, &checker);
+                        if (checker.violation) |viol| return viol;
+                    }
+                }
+            }
+            return null;
+        }
+
         /// Quiescent leak-debugging helper: run a BFS from `Binding.traceRoots`
-        /// through strong `Binding.trace` edges and return the shortest chain
-        /// of `CellEntry` values keeping `target` alive (`[root, ..., target]`).
+        /// through strong `Binding.trace` and ephemeron `Binding.traceEphemeron`
+        /// edges and return the shortest labeled retaining path (`[root, ..., target]`).
         /// Returns `null` if `target` is unmanaged or unreachable from roots.
         /// Caller owns the returned slice and must free it with `allocator`.
-        pub fn findRetainingPath(
+        pub fn findRetainingPathDetailed(
             self: *Self,
             allocator: std.mem.Allocator,
             target: *anyopaque,
-        ) !?[]CellEntry {
+        ) !?[]RetainingStep {
             std.debug.assert(!self.marking.load(.acquire));
             self.finishSweeping();
+            {
+                if (self.syncAllocMetadata()) self.lockAlloc();
+                defer if (self.syncAllocMetadata()) self.unlockAlloc();
+                const reopen_shards = self.closeAndFoldPublicationShards();
+                if (reopen_shards) self.reopenShardedPublication();
+            }
             const target_header = self.headerForPayload(target) orelse return null;
+
+            const ParentEdge = struct {
+                parent: ?*Header,
+                kind: RetainingEdgeKind,
+                name: []const u8 = "",
+                index: usize = 0,
+            };
 
             const BfsState = struct {
                 heap: *Self,
                 allocator: std.mem.Allocator,
                 queue: std.ArrayListUnmanaged(*Header) = .empty,
-                parents: std.AutoHashMapUnmanaged(*Header, ?*Header) = .empty,
+                parents: std.AutoHashMapUnmanaged(*Header, ParentEdge) = .empty,
                 current_parent: ?*Header = null,
+                ephemeron_mode: bool = false,
                 target: *Header,
                 found: bool = false,
                 err: ?error{OutOfMemory} = null,
 
-                fn visit(st: *@This(), h: *Header) void {
+                fn visit(st: *@This(), h: *Header, kind: RetainingEdgeKind, name: []const u8, index: usize) void {
                     if (st.found or st.err != null) return;
                     if (st.parents.contains(h)) return;
-                    st.parents.put(st.allocator, h, st.current_parent) catch |e| {
+                    const effective_kind: RetainingEdgeKind = if (st.current_parent == null)
+                        (if (kind == .conservative or kind == .variable or kind == .internal or kind == .property or kind == .index) kind else .root)
+                    else if (st.ephemeron_mode)
+                        .ephemeron
+                    else
+                        kind;
+                    st.parents.put(st.allocator, h, .{
+                        .parent = st.current_parent,
+                        .kind = effective_kind,
+                        .name = name,
+                        .index = index,
+                    }) catch |e| {
                         st.err = e;
                         return;
                     };
@@ -1478,22 +1653,40 @@ pub fn Heap(comptime Binding: type) type {
                 pub fn markNonNull(pv: *PV, cell: *anyopaque) void {
                     const h = Self.headerOf(cell);
                     if (h.magic != header_magic) return;
-                    pv.state.visit(h);
+                    pv.state.visit(h, .strong, "", 0);
                 }
                 pub fn markSlice(pv: *PV, cells: []const ?*anyopaque) void {
-                    for (cells) |c| pv.mark(c);
+                    for (cells, 0..) |c, i| {
+                        if (c) |p| {
+                            const h = Self.headerOf(p);
+                            if (h.magic != header_magic) continue;
+                            pv.state.visit(h, .index, "", i);
+                        }
+                    }
                 }
-                pub fn markProperty(pv: *PV, _: []const u8, cell: ?*anyopaque) void {
-                    pv.mark(cell);
+                pub fn markProperty(pv: *PV, name: []const u8, cell: ?*anyopaque) void {
+                    const p = cell orelse return;
+                    const h = Self.headerOf(p);
+                    if (h.magic != header_magic) return;
+                    pv.state.visit(h, .property, name, 0);
                 }
-                pub fn markIndex(pv: *PV, _: usize, cell: ?*anyopaque) void {
-                    pv.mark(cell);
+                pub fn markIndex(pv: *PV, index: usize, cell: ?*anyopaque) void {
+                    const p = cell orelse return;
+                    const h = Self.headerOf(p);
+                    if (h.magic != header_magic) return;
+                    pv.state.visit(h, .index, "", index);
                 }
-                pub fn markVariable(pv: *PV, _: []const u8, cell: ?*anyopaque) void {
-                    pv.mark(cell);
+                pub fn markVariable(pv: *PV, name: []const u8, cell: ?*anyopaque) void {
+                    const p = cell orelse return;
+                    const h = Self.headerOf(p);
+                    if (h.magic != header_magic) return;
+                    pv.state.visit(h, .variable, name, 0);
                 }
-                pub fn markInternal(pv: *PV, _: []const u8, cell: ?*anyopaque) void {
-                    pv.mark(cell);
+                pub fn markInternal(pv: *PV, name: []const u8, cell: ?*anyopaque) void {
+                    const p = cell orelse return;
+                    const h = Self.headerOf(p);
+                    if (h.magic != header_magic) return;
+                    pv.state.visit(h, .internal, name, 0);
                 }
                 pub fn isManaged(pv: *PV, cell: ?*anyopaque) bool {
                     const p = cell orelse return false;
@@ -1501,12 +1694,13 @@ pub fn Heap(comptime Binding: type) type {
                 }
                 pub fn isMarked(pv: *PV, cell: ?*anyopaque) bool {
                     const p = cell orelse return false;
-                    const h = pv.heap.headerForPayload(p) orelse return false;
+                    const h = Self.headerOf(p);
+                    if (h.magic != header_magic) return false;
                     return pv.state.parents.contains(h);
                 }
                 pub fn markConservativeWord(pv: *PV, word: usize) void {
                     const h = pv.heap.headerForInteriorAddress(word) orelse return;
-                    pv.state.visit(h);
+                    pv.state.visit(h, .conservative, "", 0);
                 }
                 pub fn markConservativeWords(pv: *PV, start: [*]const usize, words: usize) void {
                     for (0..words) |i| pv.markConservativeWord(start[i]);
@@ -1536,34 +1730,72 @@ pub fn Heap(comptime Binding: type) type {
             if (state.err) |e| return e;
 
             var qhead: usize = 0;
-            while (!state.found and qhead < state.queue.items.len) : (qhead += 1) {
-                const cur = state.queue.items[qhead];
-                state.current_parent = cur;
-                if (!isLeafKind(cur.kind)) Binding.trace(payloadOf(cur), cur.kind, &pv);
-                if (state.err) |e| return e;
+            while (!state.found) {
+                while (!state.found and qhead < state.queue.items.len) : (qhead += 1) {
+                    const cur = state.queue.items[qhead];
+                    state.current_parent = cur;
+                    state.ephemeron_mode = false;
+                    if (!isLeafKind(cur.kind)) Binding.trace(payloadOf(cur), cur.kind, &pv);
+                    if (state.err) |e| return e;
+                }
+                if (state.found) break;
+                if (@hasDecl(Binding, "traceEphemeron") and self.bindingHasWeakWork()) {
+                    const before_len = state.queue.items.len;
+                    var i: usize = 0;
+                    while (!state.found and i < before_len) : (i += 1) {
+                        const cur = state.queue.items[i];
+                        const is_weak = if (comptime @hasDecl(Binding, "isWeakContainer"))
+                            Binding.isWeakContainer(cur.kind)
+                        else
+                            true;
+                        if (!is_weak) continue;
+                        state.current_parent = cur;
+                        state.ephemeron_mode = true;
+                        Binding.traceEphemeron(self.ctx, payloadOf(cur), cur.kind, &pv);
+                        if (state.err) |e| return e;
+                    }
+                    state.ephemeron_mode = false;
+                    if (!state.found and state.queue.items.len == before_len) break;
+                } else {
+                    break;
+                }
             }
             if (!state.found) return null;
 
             var len: usize = 0;
             var walk: ?*Header = target_header;
-            while (walk) |h| : (walk = state.parents.get(h).?) len += 1;
+            while (walk) |h| : (walk = state.parents.get(h).?.parent) len += 1;
 
-            const result = try allocator.alloc(CellEntry, len);
+            const result = try allocator.alloc(RetainingStep, len);
             var idx = len;
             walk = target_header;
-            while (walk) |h| : (walk = state.parents.get(h).?) {
+            while (walk) |h| {
+                const edge = state.parents.get(h).?;
                 idx -= 1;
                 result[idx] = .{
-                    .payload = payloadOf(h),
-                    .metadata = .{
-                        .id = h.stable_id,
-                        .kind = h.kind,
-                        .size = headerPayloadSize(h),
-                    },
-                    .young = headerFlagLoad(h, header_young, .acquire),
-                    .age = h.age,
+                    .cell = cellEntryOf(h),
+                    .edge_kind = edge.kind,
+                    .edge_name = edge.name,
+                    .edge_index = edge.index,
                 };
+                walk = edge.parent;
             }
+            return result;
+        }
+
+        /// Quiescent leak-debugging helper: return the shortest chain of
+        /// `CellEntry` values keeping `target` alive (`[root, ..., target]`),
+        /// traversing strong and ephemeron edges. Use `findRetainingPathDetailed`
+        /// to also inspect edge labels (`property`, `index`, `ephemeron`, etc.).
+        pub fn findRetainingPath(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            target: *anyopaque,
+        ) !?[]CellEntry {
+            const detailed = (try self.findRetainingPathDetailed(allocator, target)) orelse return null;
+            defer allocator.free(detailed);
+            const result = try allocator.alloc(CellEntry, detailed.len);
+            for (detailed, 0..) |step, i| result[i] = step.cell;
             return result;
         }
 
