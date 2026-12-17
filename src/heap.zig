@@ -185,6 +185,25 @@ const use_pthread_weak_lock = builtin.link_libc and switch (builtin.os.tag) {
     else => false,
 };
 
+inline fn spinLockAcquire(state: *std.atomic.Value(u32)) void {
+    var spins: usize = 0;
+    while (state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        while (state.load(.monotonic) != 0) : (spins += 1) {
+            // Read-spin (TTAS) while a peer owns the short critical section
+            // instead of issuing a failing CAS on every pass, and yield
+            // periodically to prevent CPU starvation on saturated heaps.
+            if ((spins & 0x3f) == 0x3f)
+                std.Thread.yield() catch {}
+            else
+                std.atomic.spinLoopHint();
+        }
+    }
+}
+
+inline fn spinLockRelease(state: *std.atomic.Value(u32)) void {
+    state.store(0, .release);
+}
+
 const WeakLock = if (use_pthread_weak_lock) struct {
     mutex: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
 
@@ -203,11 +222,11 @@ const WeakLock = if (use_pthread_weak_lock) struct {
     state: std.atomic.Value(u32) = .init(0),
 
     inline fn lock(self: *@This()) void {
-        while (self.state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+        spinLockAcquire(&self.state);
     }
 
     inline fn unlock(self: *@This()) void {
-        self.state.store(0, .release);
+        spinLockRelease(&self.state);
     }
 
     inline fn deinit(_: *@This()) void {}
@@ -415,7 +434,7 @@ pub fn Heap(comptime Binding: type) type {
         /// this read-mostly gate and drain active publishers before folding the
         /// aggregate deltas. Marking keeps it closed and uses the proven global
         /// born-grey path.
-        sharded_publication_gate: std.atomic.Value(bool) = .init(true),
+        sharded_publication_gate: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(true),
         publication_shards: [publication_shard_count]CacheAlignedPublicationShard = @splat(.{}),
         live_cells: usize = 0,
         bytes_live: usize = 0,
@@ -483,7 +502,7 @@ pub fn Heap(comptime Binding: type) type {
         weak_probe_young: bool = false,
         /// Stamp of the current minor trace attempt; see `Visitor.minorTraceEpoch`.
         minor_trace_epoch: u64 = 0,
-        remember_lock: std.atomic.Value(u32) = .init(0),
+        remember_lock: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
         nursery_force_full: std.atomic.Value(bool) = .init(false),
         /// True between `startMarking` and `finishMarking`: an incremental mark
         /// is in progress and the mutator runs between `markStep`s. While set,
@@ -497,7 +516,7 @@ pub fn Heap(comptime Binding: type) type {
         /// while peer mutators read it on their `create` / `writeBarrier` hot
         /// paths with no GIL. The load is `.acquire` / store `.release`, which
         /// on x86_64/arm64 is a plain `mov` — the M1/M2 fast path is unchanged.
-        marking: std.atomic.Value(bool) = .init(false),
+        marking: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false),
         /// Sticky for one mark attempt. Mark claims precede worklist publication,
         /// so any append failure makes the current closure incomplete; every
         /// sweep boundary checks this flag and aborts without freeing cells.
@@ -514,7 +533,7 @@ pub fn Heap(comptime Binding: type) type {
         /// `barrier_lock` (a brief atomic spinlock; no std.Thread.Mutex in this
         /// zig). The marker drains it into `mark_stack` between local rounds.
         barrier_buf: std.ArrayListUnmanaged(*Header) = .empty,
-        barrier_lock: std.atomic.Value(u32) = .init(0),
+        barrier_lock: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
         /// Cells allocated *during* a concurrent mark. They are born marked (so
         /// the in-progress cycle never sweeps them) but are NOT handed to the
         /// marker mid-cycle — the mutator is still initializing the payload, so
@@ -546,7 +565,7 @@ pub fn Heap(comptime Binding: type) type {
         /// take the parallel finish/abort path merely to make marker lookups
         /// TSan-clean.
         concurrent_marker_metadata: bool = false,
-        alloc_lock: std.atomic.Value(u32) = .init(0),
+        alloc_lock: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
         /// Test-only telemetry used to prove batched publication acquires the
         /// heap metadata lock once. The increment compiles out of release
         /// builds; keeping the field unconditional avoids changing Self's type
@@ -764,11 +783,18 @@ pub fn Heap(comptime Binding: type) type {
             /// stayed white the slot is set to null (the cell is dying).
             pub fn markWeak(v: *Visitor, slot: *?*anyopaque) void {
                 if (slot.*) |target| v.noteWeakReferent(target);
-                v.heap.lockWeak();
-                defer v.heap.unlockWeak();
-                v.heap.weak_slots.append(v.heap.aux, slot) catch {
+                const h = v.heap;
+                if (!h.syncAllocMetadata() and !h.concurrent.load(.acquire) and
+                    h.weak_slots.items.len < h.weak_slots.capacity)
+                {
+                    h.weak_slots.appendAssumeCapacity(slot);
+                    return;
+                }
+                h.lockWeak();
+                defer h.unlockWeak();
+                h.weak_slots.append(h.aux, slot) catch {
                     v.oom = true;
-                    v.heap.noteMarkWorkFailure();
+                    h.noteMarkWorkFailure();
                 };
             }
 
@@ -777,11 +803,18 @@ pub fn Heap(comptime Binding: type) type {
             /// a future retargeting API cannot lose a newly published target.
             pub fn markWeakAtomic(v: *Visitor, slot: *std.atomic.Value(?*anyopaque)) void {
                 if (slot.load(.acquire)) |target| v.noteWeakReferent(target);
-                v.heap.lockWeak();
-                defer v.heap.unlockWeak();
-                v.heap.weak_atomic_slots.append(v.heap.aux, slot) catch {
+                const h = v.heap;
+                if (!h.syncAllocMetadata() and !h.concurrent.load(.acquire) and
+                    h.weak_atomic_slots.items.len < h.weak_atomic_slots.capacity)
+                {
+                    h.weak_atomic_slots.appendAssumeCapacity(slot);
+                    return;
+                }
+                h.lockWeak();
+                defer h.unlockWeak();
+                h.weak_atomic_slots.append(h.aux, slot) catch {
                     v.oom = true;
-                    v.heap.noteMarkWorkFailure();
+                    h.noteMarkWorkFailure();
                 };
             }
         };
@@ -1759,17 +1792,17 @@ pub fn Heap(comptime Binding: type) type {
         }
 
         inline fn lockBarrier(self: *Self) void {
-            while (self.barrier_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+            spinLockAcquire(&self.barrier_lock);
         }
         inline fn unlockBarrier(self: *Self) void {
-            self.barrier_lock.store(0, .release);
+            spinLockRelease(&self.barrier_lock);
         }
 
         inline fn lockRemember(self: *Self) void {
-            while (self.remember_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+            spinLockAcquire(&self.remember_lock);
         }
         inline fn unlockRemember(self: *Self) void {
-            self.remember_lock.store(0, .release);
+            spinLockRelease(&self.remember_lock);
         }
 
         inline fn lockWeak(self: *Self) void {
@@ -1782,23 +1815,11 @@ pub fn Heap(comptime Binding: type) type {
         }
 
         inline fn lockAlloc(self: *Self) void {
-            var spins: usize = 0;
-            while (self.alloc_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
-                while (self.alloc_lock.load(.monotonic) != 0) : (spins += 1) {
-                    // Read-spin while a peer owns the short publication
-                    // section instead of issuing a failing CAS on every pass;
-                    // yield periodically so many mutators do not starve the
-                    // current owner on CPU-saturated heaps.
-                    if ((spins & 0x3f) == 0x3f)
-                        std.Thread.yield() catch {}
-                    else
-                        std.atomic.spinLoopHint();
-                }
-            }
+            spinLockAcquire(&self.alloc_lock);
             if (builtin.is_test) self.alloc_lock_acquisitions_for_testing += 1;
         }
         inline fn unlockAlloc(self: *Self) void {
-            self.alloc_lock.store(0, .release);
+            spinLockRelease(&self.alloc_lock);
         }
 
         inline fn publishCollectionPhase(self: *Self, boundary: CollectionPhaseBoundary) void {
