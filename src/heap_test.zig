@@ -3419,3 +3419,540 @@ test "minor trace epochs are unique per attempt and absent from full marking" {
     try std.testing.expect(rt.epochs.items.len != 0);
     for (rt.epochs.items) |epoch| try std.testing.expectEqual(@as(u64, 0), epoch);
 }
+
+test "nursery_force_full triggers full collection even when nursery is empty" {
+    const a = std.testing.allocator;
+    var rt = TestRT{};
+    defer rt.roots.deinit(a);
+    defer rt.finalized.deinit(a);
+
+    var heap = Heap(TestRT).init(a, &rt);
+    defer heap.deinit();
+    heap.setNurseryEnabled(true);
+
+    const old = try heap.createInit(TestRT.Node, .node, .{ .id = 1 });
+    try rt.roots.append(a, old);
+    heap.collectYoung(); // promotes `old`, nursery is now empty (young_bytes == 0)
+    try std.testing.expectEqual(@as(usize, 0), heap.young_bytes);
+
+    // Drop root and force a full GC via null weak barrier while nursery is empty.
+    rt.roots.clearRetainingCapacity();
+    heap.writeBarrierWeak(null);
+    try std.testing.expect(heap.shouldCollectYoung());
+    heap.maybeCollect();
+
+    try std.testing.expect(!heap.nursery_force_full.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), heap.full_collections);
+    try std.testing.expectEqual(@as(usize, 0), heap.live_cells);
+    try std.testing.expectEqualSlices(u32, &.{1}, rt.finalized.items);
+    try heap.verifyHeap();
+}
+
+test "unaligned and low wild pointers are rejected safely without UB" {
+    const a = std.testing.allocator;
+    var rt = TestRT{};
+    defer rt.roots.deinit(a);
+    defer rt.finalized.deinit(a);
+
+    var heap = Heap(TestRT).init(a, &rt);
+    defer heap.deinit();
+    heap.setNurseryEnabled(true);
+
+    const live = try heap.createInit(TestRT.Node, .node, .{ .id = 1 });
+    try rt.roots.append(a, live);
+
+    const bad_addrs = [_]usize{ 1, 7, 8, 16, 31, 0x1001, 0x1007, 0x1008, @intFromPtr(live) + 1 };
+    var visitor = Heap(TestRT).Visitor{ .heap = &heap };
+    for (bad_addrs) |addr| {
+        const ptr: *anyopaque = @ptrFromInt(addr);
+        try std.testing.expect(!visitor.isManaged(ptr));
+        try std.testing.expectEqual(@as(?Heap(TestRT).CellMetadata, null), heap.cellMetadata(ptr));
+        heap.writeBarrier(ptr);
+        heap.writeBarrierFrom(ptr, live);
+        heap.writeBarrierFrom(live, ptr);
+    }
+    try heap.verifyHeap();
+}
+
+test "conservative address-index OOM aborts cleanly instead of panicking" {
+    const a = std.testing.allocator;
+    var rt = TestRT{};
+    defer rt.roots.deinit(a);
+    defer rt.finalized.deinit(a);
+
+    var scratch = std.testing.FailingAllocator.init(a, .{});
+    var heap = Heap(TestRT).init(a, &rt);
+    heap.setAuxAllocator(scratch.allocator());
+    defer heap.deinit();
+
+    const n1 = try heap.createInit(TestRT.Node, .node, .{ .id = 1 });
+    const n2 = try heap.createInit(TestRT.Node, .node, .{ .id = 2 });
+    const words = [_]usize{@intFromPtr(n1)};
+    rt.conservative_words = &words;
+    _ = n2;
+
+    // Pre-reserve mark_stack so only building `addr_index` allocates and fails.
+    try heap.mark_stack.ensureTotalCapacityPrecise(scratch.allocator(), 8);
+    scratch.fail_index = scratch.alloc_index;
+
+    heap.collect();
+    try std.testing.expect(scratch.has_induced_failure);
+    try std.testing.expect(heap.markWorkPublicationFailed());
+    try std.testing.expectEqual(@as(usize, 2), heap.live_cells);
+    try std.testing.expectEqual(@as(usize, 0), rt.finalized.items.len);
+    try std.testing.expectEqual(@as(usize, 1), heap.accounting().aborted_collections);
+
+    scratch.fail_index = std.math.maxInt(usize);
+    heap.collect();
+    try std.testing.expect(!heap.markWorkPublicationFailed());
+    try std.testing.expectEqual(@as(usize, 1), heap.live_cells);
+    try std.testing.expectEqualSlices(u32, &.{2}, rt.finalized.items);
+    try heap.verifyHeap();
+}
+
+const FastWeakContainerRT = struct {
+    pub const Kind = enum { node, table };
+    const Node = struct { id: u32 = 0, strong: ?*Node = null };
+    const Entry = struct { key: ?*Node = null, value: ?*Node = null };
+    const Table = struct { entries: std.ArrayListUnmanaged(Entry) = .empty };
+
+    roots: std.ArrayListUnmanaged(*anyopaque) = .empty,
+    finalized: std.ArrayListUnmanaged(u32) = .empty,
+    ephemeron_non_table_calls: usize = 0,
+    after_weak_non_table_calls: usize = 0,
+    ephemeron_table_calls: usize = 0,
+
+    pub fn isWeakContainer(kind: Kind) bool {
+        return kind == .table;
+    }
+    pub fn traceRoots(self: *FastWeakContainerRT, v: anytype) void {
+        for (self.roots.items) |r| v.mark(r);
+    }
+    pub fn trace(cell: *anyopaque, kind: Kind, v: anytype) void {
+        switch (kind) {
+            .node => {
+                const n: *Node = @ptrCast(@alignCast(cell));
+                v.mark(n.strong);
+            },
+            .table => {
+                const t: *Table = @ptrCast(@alignCast(cell));
+                for (t.entries.items) |*e| v.markWeak(@ptrCast(&e.key));
+            },
+        }
+    }
+    pub fn traceEphemeron(self: *FastWeakContainerRT, cell: *anyopaque, kind: Kind, v: anytype) void {
+        switch (kind) {
+            .node => self.ephemeron_non_table_calls += 1,
+            .table => {
+                self.ephemeron_table_calls += 1;
+                const t: *Table = @ptrCast(@alignCast(cell));
+                for (t.entries.items) |e| {
+                    if (v.isMarked(e.key)) v.mark(e.value);
+                }
+            },
+        }
+    }
+    pub fn afterWeak(self: *FastWeakContainerRT, cell: *anyopaque, kind: Kind) void {
+        switch (kind) {
+            .node => self.after_weak_non_table_calls += 1,
+            .table => {
+                const t: *Table = @ptrCast(@alignCast(cell));
+                var i: usize = 0;
+                while (i < t.entries.items.len) {
+                    if (t.entries.items[i].key == null) _ = t.entries.swapRemove(i) else i += 1;
+                }
+            },
+        }
+    }
+    pub fn finalize(self: *FastWeakContainerRT, cell: *anyopaque, kind: Kind) void {
+        switch (kind) {
+            .node => self.finalized.append(std.testing.allocator, @as(*Node, @ptrCast(@alignCast(cell))).id) catch {},
+            .table => @as(*Table, @ptrCast(@alignCast(cell))).entries.deinit(std.testing.allocator),
+        }
+    }
+};
+
+test "multi-hop ephemeron chain converges and isWeakContainer skips non-weak cells" {
+    const a = std.testing.allocator;
+    var rt = FastWeakContainerRT{};
+    defer rt.roots.deinit(a);
+    defer rt.finalized.deinit(a);
+
+    var heap = Heap(FastWeakContainerRT).init(a, &rt);
+    defer heap.deinit();
+
+    // Create 100 plain nodes + 4 chained WeakMaps: k1 -> k2 -> k3 -> k4 -> v
+    const k1 = try heap.createInit(FastWeakContainerRT.Node, .node, .{ .id = 1 });
+    const k2 = try heap.createInit(FastWeakContainerRT.Node, .node, .{ .id = 2 });
+    const k3 = try heap.createInit(FastWeakContainerRT.Node, .node, .{ .id = 3 });
+    const k4 = try heap.createInit(FastWeakContainerRT.Node, .node, .{ .id = 4 });
+    const val = try heap.createInit(FastWeakContainerRT.Node, .node, .{ .id = 5 });
+    const dead_k = try heap.createInit(FastWeakContainerRT.Node, .node, .{ .id = 6 });
+    const dead_v = try heap.createInit(FastWeakContainerRT.Node, .node, .{ .id = 7 });
+
+    var prev = k1;
+    for (0..100) |i| {
+        const extra = try heap.createInit(FastWeakContainerRT.Node, .node, .{ .id = @intCast(100 + i) });
+        prev.strong = extra;
+        prev = extra;
+    }
+
+    const t1 = try heap.createInit(FastWeakContainerRT.Table, .table, .{});
+    const t2 = try heap.createInit(FastWeakContainerRT.Table, .table, .{});
+    const t3 = try heap.createInit(FastWeakContainerRT.Table, .table, .{});
+    const t4 = try heap.createInit(FastWeakContainerRT.Table, .table, .{});
+    // Reverse order to force multiple fixpoint iterations!
+    try t4.entries.append(a, .{ .key = k4, .value = val });
+    try t3.entries.append(a, .{ .key = k3, .value = k4 });
+    try t2.entries.append(a, .{ .key = k2, .value = k3 });
+    try t1.entries.append(a, .{ .key = k1, .value = k2 });
+    try t1.entries.append(a, .{ .key = dead_k, .value = dead_v });
+
+    try rt.roots.appendSlice(a, &.{ t4, t3, t2, t1, k1 });
+    heap.collect();
+
+    try std.testing.expectEqual(@as(usize, 0), rt.ephemeron_non_table_calls);
+    try std.testing.expectEqual(@as(usize, 0), rt.after_weak_non_table_calls);
+    try std.testing.expect(rt.ephemeron_table_calls >= 4);
+    // 100 extras + k1..k4 + val + t1..t4 = 109 live; dead_k + dead_v reclaimed.
+    try std.testing.expectEqual(@as(usize, 109), heap.live_cells);
+    try std.testing.expectEqual(@as(usize, 2), rt.finalized.items.len);
+    try std.testing.expectEqual(@as(usize, 1), t1.entries.items.len);
+    try heap.verifyHeap();
+}
+
+test "weak_slots exceeding live_cells during concurrent marking clears dead slots cleanly" {
+    const a = std.testing.allocator;
+    var rt = FastWeakContainerRT{};
+    defer rt.roots.deinit(a);
+    defer rt.finalized.deinit(a);
+
+    var heap = Heap(FastWeakContainerRT).init(a, &rt);
+    heap.setAuxAllocator(std.heap.page_allocator);
+    defer heap.deinit();
+
+    const table = try heap.createInit(FastWeakContainerRT.Table, .table, .{});
+    const dead_key = try heap.createInit(FastWeakContainerRT.Node, .node, .{ .id = 99 });
+    // Register 256 weak slots on 1 table when live_cells is only 2.
+    for (0..256) |_| try table.entries.append(a, .{ .key = dead_key, .value = null });
+    try rt.roots.append(a, table);
+
+    heap.beginConcurrentMark();
+    while (!heap.concurrentMarkRound()) {}
+    heap.finishConcurrentMark();
+
+    try std.testing.expectEqual(@as(usize, 1), heap.live_cells);
+    try std.testing.expectEqual(@as(usize, 0), table.entries.items.len);
+    try std.testing.expectEqualSlices(u32, &.{99}, rt.finalized.items);
+    try heap.verifyHeap();
+}
+
+test "sharded publication handles more than 64 sequential threads without exhausting slots" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+
+    var rt = ShardedBatchTestRT{};
+    const H = Heap(ShardedBatchTestRT);
+    var heap = H.init(std.heap.page_allocator, &rt);
+    heap.setNurseryEnabled(true);
+    heap.setParallel(true);
+    defer heap.deinit();
+
+    const batch_size = 64;
+    const total_threads = 72; // exceeds the 64-entry shard table
+    const Worker = struct {
+        heap: *H,
+        fn run(self: *@This()) void {
+            var nodes: [batch_size]*ShardedBatchTestRT.Node = undefined;
+            const n = self.heap.createBatch(ShardedBatchTestRT.Node, .node, &nodes) catch unreachable;
+            std.debug.assert(n == batch_size);
+            for (nodes, 0..) |node, i| node.* = .{ .id = i };
+        }
+    };
+
+    var worker = Worker{ .heap = &heap };
+    for (0..total_threads) |i| {
+        const t = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+        t.join();
+        // Collect periodically so published[] (capacity 4096) stays bounded.
+        if ((i + 1) % 32 == 0) {
+            heap.collectYoung();
+            rt.next_published.store(0, .release);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, total_threads), heap.sharded_publications_for_testing.load(.monotonic));
+    heap.collectYoung();
+    try std.testing.expectEqual(@as(usize, 0), heap.accounting().live_cells);
+    try heap.verifyHeap();
+}
+
+test "external memory pressure, configurable thresholds, flex allocs, and diagnostics" {
+    const a = std.testing.allocator;
+    var rt = EphRT{ .has_weak_work = false };
+    defer rt.roots.deinit(a);
+    defer rt.finalized.deinit(a);
+
+    const H = Heap(EphRT);
+    var heap = H.init(a, &rt);
+    defer heap.deinit();
+
+    heap.setMinThresholdBytes(1024);
+    heap.setMaxThresholdBytes(8192);
+    heap.setGrowthFactorPercent(150);
+
+    const n = try heap.createInit(EphRT.Node, .node, .{ .id = 1 });
+    const flex = try heap.createExtra(EphRT.Node, 128, .node);
+    flex.* = .{ .id = 2 };
+    const raw_sized = try heap.createSized(64, .node);
+    const sized_node: *EphRT.Node = @ptrCast(@alignCast(raw_sized));
+    sized_node.* = .{ .id = 3 };
+    try rt.roots.appendSlice(a, &.{ n, flex, sized_node });
+
+    try std.testing.expectEqual(@sizeOf(EphRT.Node) + 128, heap.cellMetadata(flex).?.size);
+    try std.testing.expectEqual(@as(usize, 64), heap.cellMetadata(raw_sized).?.size);
+
+    // External bytes push shouldCollect() over threshold even with tiny cell bytes.
+    heap.threshold_bytes = 4096;
+    try std.testing.expect(!heap.shouldCollect());
+    heap.addExternalBytes(4096);
+    try std.testing.expectEqual(@as(usize, 4096), heap.externalBytes());
+    try std.testing.expectEqual(@as(usize, 4096), heap.accounting().external_bytes);
+    try std.testing.expect(heap.shouldCollect());
+    heap.subExternalBytes(5000); // saturates at 0
+    try std.testing.expectEqual(@as(usize, 0), heap.externalBytes());
+
+    // statsByKind and forEachCell inspect every live cell cleanly.
+    const kind_stats = heap.statsByKind();
+    try std.testing.expectEqual(@as(usize, 3), kind_stats.get(.node).cells);
+    try std.testing.expectEqual(@as(usize, 0), kind_stats.get(.table).cells);
+
+    var visited_count: usize = 0;
+    heap.forEachCell(&visited_count, struct {
+        fn cb(count: *usize, entry: H.CellEntry) void {
+            std.debug.assert(entry.metadata.kind == .node);
+            count.* += 1;
+        }
+    }.cb);
+    try std.testing.expectEqual(@as(usize, 3), visited_count);
+
+    // Full collect respects configured growth factor & max cap.
+    heap.collect();
+    try std.testing.expect(heap.threshold_bytes >= 1024 and heap.threshold_bytes <= 8192);
+    try heap.verifyHeap();
+
+    // writeBarrierSlice preserves young children behind an old owner.
+    heap.setNurseryEnabled(true);
+    const child_a = try heap.createInit(EphRT.Node, .node, .{ .id = 10 });
+    const child_b = try heap.createInit(EphRT.Node, .node, .{ .id = 11 });
+    n.strong = child_a;
+    child_a.strong = child_b;
+    const batch_ptrs = [_]?*anyopaque{ child_a, null, child_b };
+    heap.writeBarrierSlice(n, &batch_ptrs);
+    heap.collectYoung();
+    try std.testing.expectEqual(@as(usize, 5), heap.live_cells);
+    try heap.verifyHeap();
+
+    // Disabling payload_index still keeps isManaged/verifyHeap working cleanly.
+    heap.setPayloadIndexEnabled(false);
+    try std.testing.expectEqual(@as(usize, 0), heap.payload_index.count());
+    var v = H.Visitor{ .heap = &heap };
+    try std.testing.expect(v.isManaged(n));
+    try heap.verifyHeap();
+}
+
+test "randomized graph fuzzer matches ground-truth BFS reachability across all GC modes" {
+    const a = std.testing.allocator;
+    const FuzzRT = struct {
+        pub const Kind = enum { node };
+        const Node = struct {
+            id: u32,
+            edges: [3]?*Node = .{ null, null, null },
+            weak: ?*anyopaque = null,
+            pinned: bool = false,
+        };
+
+        roots: std.ArrayListUnmanaged(*Node) = .empty,
+        all_live_ids: std.AutoHashMapUnmanaged(u32, void) = .empty,
+
+        pub fn traceRoots(self: *@This(), v: anytype) void {
+            for (self.roots.items) |r| v.mark(r);
+        }
+        pub fn trace(cell: *anyopaque, _: Kind, v: anytype) void {
+            const n: *Node = @ptrCast(@alignCast(cell));
+            for (n.edges) |e| v.mark(e);
+            v.markWeak(&n.weak);
+        }
+        pub fn canRelocate(_: *@This(), cell: *anyopaque, _: Kind) bool {
+            const n: *Node = @ptrCast(@alignCast(cell));
+            return !n.pinned;
+        }
+        pub fn relocateRoots(self: *@This(), v: anytype) void {
+            for (self.roots.items) |*r| r.* = @ptrCast(@alignCast(v.resolve(r.*)));
+        }
+        pub fn relocateCell(_: *@This(), cell: *anyopaque, _: Kind, v: anytype) void {
+            const n: *Node = @ptrCast(@alignCast(cell));
+            for (&n.edges) |*e| {
+                if (e.*) |target| e.* = @ptrCast(@alignCast(v.resolve(target)));
+            }
+            if (n.weak) |w| n.weak = v.resolve(w);
+        }
+        pub fn verifyRelocationRoots(self: *@This(), v: anytype) void {
+            for (self.roots.items) |r| std.debug.assert(!v.moved(r));
+        }
+        pub fn verifyRelocationCell(_: *@This(), cell: *anyopaque, _: Kind, v: anytype) void {
+            const n: *Node = @ptrCast(@alignCast(cell));
+            std.debug.assert(!v.moved(cell));
+            for (n.edges) |e| {
+                if (e) |target| std.debug.assert(!v.moved(target));
+            }
+            if (n.weak) |w| std.debug.assert(!v.moved(w));
+        }
+        pub fn finalize(self: *@This(), cell: *anyopaque, _: Kind) void {
+            const n: *Node = @ptrCast(@alignCast(cell));
+            const removed = self.all_live_ids.remove(n.id);
+            std.debug.assert(removed);
+        }
+    };
+
+    var rt = FuzzRT{};
+    defer rt.roots.deinit(a);
+    defer rt.all_live_ids.deinit(a);
+
+    var heap = Heap(FuzzRT).init(a, &rt);
+    defer heap.deinit();
+    heap.setNurseryTenuringAge(2);
+    heap.setNurseryEnabled(true);
+    heap.setMovingNurseryEnabled(true);
+
+    var prng = std.Random.DefaultPrng.init(0x5eed_cafe_1234_5678);
+    const rng = prng.random();
+    var next_id: u32 = 1;
+
+    var bfs_queue: std.ArrayListUnmanaged(*FuzzRT.Node) = .empty;
+    defer bfs_queue.deinit(a);
+    var reachable: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer reachable.deinit(a);
+    var active_nodes: std.ArrayListUnmanaged(*FuzzRT.Node) = .empty;
+    defer active_nodes.deinit(a);
+
+    for (0..80) |step| {
+        // Allocate a burst of new nodes.
+        const burst = rng.intRangeAtMost(usize, 2, 10);
+        for (0..burst) |_| {
+            const id = next_id;
+            next_id += 1;
+            const node = try heap.createInit(FuzzRT.Node, .node, .{
+                .id = id,
+                .pinned = rng.intRangeLessThan(u8, 0, 5) == 0,
+            });
+            try rt.all_live_ids.put(a, id, {});
+            if (rt.roots.items.len < 8 or rng.boolean()) {
+                try rt.roots.append(a, node);
+            } else if (rt.roots.items.len > 0) {
+                const parent = rt.roots.items[rng.intRangeLessThan(usize, 0, rt.roots.items.len)];
+                const slot = rng.intRangeLessThan(usize, 0, 3);
+                parent.edges[slot] = node;
+                heap.writeBarrierFromManaged(parent, node);
+            }
+        }
+
+        // Gather all currently live nodes from heap to wire random edges.
+        active_nodes.clearRetainingCapacity();
+        heap.forEachCell(&active_nodes, struct {
+            fn cb(list: *std.ArrayListUnmanaged(*FuzzRT.Node), entry: Heap(FuzzRT).CellEntry) void {
+                list.append(std.testing.allocator, @ptrCast(@alignCast(entry.payload))) catch unreachable;
+            }
+        }.cb);
+
+        if (active_nodes.items.len > 0) {
+            for (0..16) |_| {
+                const src = active_nodes.items[rng.intRangeLessThan(usize, 0, active_nodes.items.len)];
+                const dst = active_nodes.items[rng.intRangeLessThan(usize, 0, active_nodes.items.len)];
+                if (rng.intRangeLessThan(u8, 0, 4) == 0) {
+                    src.weak = dst;
+                    heap.writeBarrierWeak(src);
+                } else {
+                    const slot = rng.intRangeLessThan(usize, 0, 3);
+                    src.edges[slot] = if (rng.intRangeLessThan(u8, 0, 3) == 0) null else dst;
+                    if (src.edges[slot]) |child| heap.writeBarrierFromManaged(src, child);
+                }
+            }
+        }
+
+        // Randomly drop some roots.
+        if (rt.roots.items.len > 3) {
+            const drops = rng.intRangeAtMost(usize, 1, rt.roots.items.len / 2);
+            for (0..drops) |_| {
+                const idx = rng.intRangeLessThan(usize, 0, rt.roots.items.len);
+                _ = rt.roots.swapRemove(idx);
+            }
+        }
+
+        // Compute ground-truth reachable set BEFORE collection.
+        bfs_queue.clearRetainingCapacity();
+        reachable.clearRetainingCapacity();
+        for (rt.roots.items) |r| {
+            if (!reachable.contains(r.id)) {
+                try reachable.put(a, r.id, {});
+                try bfs_queue.append(a, r);
+            }
+        }
+        var head: usize = 0;
+        while (head < bfs_queue.items.len) : (head += 1) {
+            const cur = bfs_queue.items[head];
+            for (cur.edges) |edge_opt| {
+                const child = edge_opt orelse continue;
+                if (!reachable.contains(child.id)) {
+                    try reachable.put(a, child.id, {});
+                    try bfs_queue.append(a, child);
+                }
+            }
+        }
+
+        // Exercise every GC mode in rotation!
+        switch (step % 5) {
+            0 => heap.collectYoung(),
+            1 => _ = heap.collectYoungAndCompact(),
+            2 => {
+                heap.collect();
+                // Full GC must match ground-truth reachability EXACTLY.
+                try std.testing.expectEqual(reachable.count(), heap.live_cells);
+                try std.testing.expectEqual(reachable.count(), rt.all_live_ids.count());
+            },
+            3 => {
+                _ = heap.collectAndCompact();
+                try std.testing.expectEqual(reachable.count(), heap.live_cells);
+                try std.testing.expectEqual(reachable.count(), rt.all_live_ids.count());
+            },
+            4 => {
+                heap.startMarking();
+                while (!heap.markStep(4)) {}
+                heap.finishMarking();
+                try std.testing.expectEqual(reachable.count(), heap.live_cells);
+                try std.testing.expectEqual(reachable.count(), rt.all_live_ids.count());
+            },
+            else => unreachable,
+        }
+
+        // Every ground-truth reachable node must STILL be alive after ANY mode!
+        var rit = reachable.keyIterator();
+        while (rit.next()) |id_ptr| {
+            try std.testing.expect(rt.all_live_ids.contains(id_ptr.*));
+        }
+
+        // Every surviving weak pointer must point to a currently live cell!
+        active_nodes.clearRetainingCapacity();
+        heap.forEachCell(&active_nodes, struct {
+            fn cb(list: *std.ArrayListUnmanaged(*FuzzRT.Node), entry: Heap(FuzzRT).CellEntry) void {
+                list.append(std.testing.allocator, @ptrCast(@alignCast(entry.payload))) catch unreachable;
+            }
+        }.cb);
+        for (active_nodes.items) |node| {
+            if (node.weak) |w| {
+                const target: *FuzzRT.Node = @ptrCast(@alignCast(w));
+                try std.testing.expect(rt.all_live_ids.contains(target.id));
+            }
+        }
+
+        try heap.verifyHeap();
+    }
+}
