@@ -38,7 +38,9 @@ fn trace(cell: *anyopaque, kind: Kind, v: anytype) void; // mark a cell's edges
 fn finalize(ctx: *B, cell: *anyopaque, kind: Kind) void; // a cell is dying
 ```
 
-Inside `traceRoots`/`trace`, call `v.mark(ptr)` for each strong reference and
+Inside `traceRoots`/`trace`, call `v.mark(ptr)` (or `v.markNonNull(ptr)` for
+non-optional pointers, and `v.markSlice(slice)` for contiguous pointer slices
+with automatic 2-ahead prefetching) for each strong reference and
 `v.markWeak(&slot)` (where `slot: *?*anyopaque`) for each weak slot. A weak slot
 whose target dies is set to `null` *before* the target's storage is freed, so it
 never dangles.
@@ -88,10 +90,11 @@ passes run in O(weak containers) instead of walking all live cells.
 `afterWeakRoots` runs after atomic weak roots (`v.markWeakAtomic`) are cleared,
 and `afterSweep` runs once per successful sweep after `alloc_lock` is released.
 
-Additional optional hooks for backing storage, conservative interior lookups,
-unbarriered old kinds, and allocation recovery:
+Additional optional hooks for backing storage, leaf/noscan fast paths,
+conservative interior lookups, unbarriered old kinds, and allocation recovery:
 
 ```zig
+fn isLeafKind(kind: Kind) bool;
 fn freeCellStorageBatch(ctx: *B, total: usize, allocations: []*anyopaque) void;
 fn recoverAllocationFailure(ctx: *B) bool;
 fn traceOldOnMinor(kind: Kind) bool;
@@ -99,6 +102,32 @@ fn classifyConservativeInterior(ctx: *B, address: usize) InteriorOwnership;
 fn publishCellAllocation(ctx: *B, allocation: *anyopaque, total: usize) void;
 fn unpublishCellAllocation(ctx: *B, allocation: *anyopaque, total: usize) void;
 ```
+
+Returning `true` from `isLeafKind(kind)` tells the collector that cells of that
+kind contain no GC pointers (e.g. strings, typed arrays, boxed floats). Leaf
+cells are marked black immediately without pushing onto the mark stack, deferred
+concurrent worklists, or barrier buffers, and skip `relocateCell`,
+`verifyRelocationCell`, and old-container carding on promotion.
+
+### Built-in helpers: `SlabPool`, `RootStack`, and `PhaseTracker`
+
+- **`gc.SlabPool`** — a ready-to-use 64 KiB-aligned size-class slab pool
+  (`32 B..1024 B`) that implements the full owned-storage contract
+  (`usesOwnedCellStorage`, `ownsCellAllocation`, `classifyConservativeInterior`,
+  `ownedCellIterator`, `allocateCellBatch`, `publishCellAllocation`,
+  `publishCellAllocationBatch`, `unpublishCellAllocation`,
+  `freeCellStorageBatch`, and the relocation reservation/commit hooks) with
+  O(1) bitmask chunk lookup, separate allocation/live bitmaps, and automatic
+  empty-chunk reclamation.
+- **`gc.RootStack` / `gc.RootHandle(T)`** — an intrusive stack-allocated
+  RAII root list (`root_stack.push(T, ptr)` + `defer handle.deinit()`) with
+  `traceRoots(v)` and `relocateRoots(v)` helpers so native C/Zig frames stay
+  rooted and automatically update pointers across compaction without heap
+  allocations.
+- **`gc.PhaseTracker`** — plugs directly into `collectionPhaseBoundary` to
+  aggregate per-phase durations (`full_prepare_ns`, `full_trace_ns`,
+  `full_sweep_ns`, `minor_*_ns`, `max_pause_ns`) using `gc.monotonicNowNs()`
+  or a custom clock function.
 
 An embedder whose backing allocator can reserve several equal-size slabs under
 one size-class lock may also provide:
@@ -218,8 +247,11 @@ var heap = gc.Heap(MyRuntime).init(allocator, &rt);
 defer heap.deinit();                  // frees + finalizes everything left
 heap.setMinThresholdBytes(256 * 1024); // configurable full-heap policy
 heap.setGrowthFactorPercent(200);
+heap.setNurseryMaxBytes(16 * 1024 * 1024); // cap nursery pause ceiling
 heap.setNurseryTenuringAge(3);        // retain survivors for three minor cycles
 heap.setNurseryEnabled(true);
+heap.setMarkThreads(4);               // opt-in parallel STW marking (1..16)
+heap.setMarkOverflowRecoveryEnabled(true); // zero-OOM mark-stack overflow recovery
 
 const obj = try heap.create(MyObject, .object); // uninitialized payload
 obj.* = .{ ... };                      // initialize before the next safepoint
@@ -236,9 +268,17 @@ heap.addExternalBytes(1024 * 1024);       // track native-backed buffers (e.g. A
 
 heap.maybeCollect();                   // call at safepoints; collects past a threshold
 heap.collect();                        // or force a full stop-the-world cycle
+// Or bound sweep pauses incrementally:
+heap.startMarking();
+while (!heap.markStep(256)) {}
+heap.finishMarkingIncrementalSweep();
+while (!heap.sweepStep(256)) {}
+
 const compacted = heap.collectAndCompact(); // opt-in binding: collect + relocate
-const stats = heap.accounting();       // race-safe generation + heap telemetry
+const stats = heap.accounting();       // race-safe generation, lifetime & compaction telemetry
+const overhead = heap.memoryOverhead(); // collector header + index + scratch byte breakdown
 const by_kind = heap.statsByKind();    // quiescent per-Kind cell/byte breakdown
+const path = try heap.findRetainingPath(allocator, ready); // shortest root-to-cell BFS path
 try heap.verifyHeap();                 // debug/diagnostic invariant audit
 ```
 
@@ -265,7 +305,8 @@ batch reports its successfully published prefix so the caller can commit that
 work before the next allocation performs recovery or reports OOM, preserving
 sequential failure ordering.
 
-`accounting()` snapshots live/young/promoted totals, completed and aborted
+`accounting()` snapshots live/young/promoted totals, lifetime allocation and
+reclamation counts/bytes, peak live cells/bytes, completed/aborted/compaction
 collection counts, the configured tenuring age, the latest minor
 survivor/reclamation/promotion bytes,
 cumulative young-input/survivor/reclamation/promotion bytes across all minor

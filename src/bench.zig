@@ -1,6 +1,7 @@
 //! Lightweight microbenchmarks for `zig-gc` (`zig build bench`).
 //! Measures allocation, batch creation, stop-the-world full mark-sweep,
-//! generational nursery collection, and stop-the-world compaction.
+//! parallel STW marking, incremental sweep pause bounds, leaf-kind noscan
+//! fast path, `SlabPool` owned storage, nursery collection, and compaction.
 
 const std = @import("std");
 const gc = @import("gc");
@@ -19,7 +20,7 @@ const BenchRT = struct {
     }
 
     pub fn traceRoots(self: *BenchRT, v: anytype) void {
-        for (self.roots.items) |r| v.mark(r);
+        for (self.roots.items) |r| v.markNonNull(r);
     }
 
     pub fn trace(cell: *anyopaque, _: Kind, v: anytype) void {
@@ -43,48 +44,165 @@ const BenchRT = struct {
     pub fn finalize(_: *BenchRT, _: *anyopaque, _: Kind) void {}
 };
 
-fn nowNs() i128 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
-    return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+const LeafBenchRT = struct {
+    pub const Kind = enum { container, leaf };
+    const Container = struct {
+        slots: [4]?*anyopaque = .{ null, null, null, null },
+    };
+    const Leaf = struct {
+        bytes: [32]u8 = @splat(0),
+    };
+
+    roots: std.ArrayListUnmanaged(*Container) = .empty,
+
+    pub fn isLeafKind(kind: Kind) bool {
+        return kind == .leaf;
+    }
+
+    pub fn hasWeakWork(_: *LeafBenchRT) bool {
+        return false;
+    }
+
+    pub fn traceRoots(self: *LeafBenchRT, v: anytype) void {
+        for (self.roots.items) |r| v.markNonNull(r);
+    }
+
+    pub fn trace(cell: *anyopaque, kind: Kind, v: anytype) void {
+        if (kind == .container) {
+            const c: *Container = @ptrCast(@alignCast(cell));
+            v.markSlice(&c.slots);
+        }
+    }
+
+    pub fn finalize(_: *LeafBenchRT, _: *anyopaque, _: Kind) void {}
+};
+
+const SlabBenchRT = struct {
+    pub const Kind = enum { node };
+    const Node = struct {
+        next: ?*Node = null,
+        payload: u64 = 0,
+    };
+
+    pool: gc.SlabPool,
+    roots: std.ArrayListUnmanaged(*Node) = .empty,
+
+    pub fn hasWeakWork(_: *SlabBenchRT) bool {
+        return false;
+    }
+    pub fn usesOwnedCellStorage(self: *SlabBenchRT, total: usize) bool {
+        return self.pool.usesOwnedCellStorage(total);
+    }
+    pub fn allCellsUseOwnedStorage(_: *SlabBenchRT) bool {
+        return true;
+    }
+    pub fn ownsCellAllocation(self: *SlabBenchRT, allocation: *anyopaque) bool {
+        return self.pool.ownsCellAllocation(allocation);
+    }
+    pub fn ownedCellIterator(self: *SlabBenchRT) gc.SlabPool.Iterator {
+        return self.pool.ownedCellIterator();
+    }
+    pub fn allocateCellBatch(self: *SlabBenchRT, total: usize, out: []*anyopaque) usize {
+        return self.pool.allocateCellBatch(total, out);
+    }
+    pub fn publishCellAllocation(self: *SlabBenchRT, allocation: *anyopaque, total: usize) void {
+        self.pool.publishCellAllocation(allocation, total);
+    }
+    pub fn publishCellAllocationBatch(
+        self: *SlabBenchRT,
+        payloads: []*anyopaque,
+        total: usize,
+        payload_offset: usize,
+    ) void {
+        self.pool.publishCellAllocationBatch(payloads, total, payload_offset);
+    }
+    pub fn unpublishCellAllocation(self: *SlabBenchRT, allocation: *anyopaque, total: usize) void {
+        self.pool.unpublishCellAllocation(allocation, total);
+    }
+    pub fn freeCellStorageBatch(self: *SlabBenchRT, total: usize, allocations: []*anyopaque) void {
+        self.pool.freeCellStorageBatch(total, allocations);
+    }
+    pub fn reserveRelocationCell(self: *SlabBenchRT, total: usize) ?*anyopaque {
+        return self.pool.reserveRelocationCell(total);
+    }
+    pub fn releaseRelocationReservation(self: *SlabBenchRT, allocation: *anyopaque, total: usize) void {
+        self.pool.releaseRelocationReservation(allocation, total);
+    }
+    pub fn commitRelocationCell(self: *SlabBenchRT, old: *anyopaque, new: *anyopaque, total: usize) void {
+        self.pool.commitRelocationCell(old, new, total);
+    }
+    pub fn traceRoots(self: *SlabBenchRT, v: anytype) void {
+        for (self.roots.items) |r| v.markNonNull(r);
+    }
+    pub fn trace(cell: *anyopaque, _: Kind, v: anytype) void {
+        const n: *Node = @ptrCast(@alignCast(cell));
+        v.mark(n.next);
+    }
+    pub fn canRelocate(_: *SlabBenchRT, _: *anyopaque, _: Kind) bool {
+        return true;
+    }
+    pub fn relocateRoots(self: *SlabBenchRT, v: anytype) void {
+        for (self.roots.items) |*r| r.* = @ptrCast(@alignCast(v.resolve(r.*)));
+    }
+    pub fn relocateCell(_: *SlabBenchRT, cell: *anyopaque, _: Kind, v: anytype) void {
+        const n: *Node = @ptrCast(@alignCast(cell));
+        if (n.next) |next| n.next = @ptrCast(@alignCast(v.resolve(next)));
+    }
+    pub fn finalize(_: *SlabBenchRT, _: *anyopaque, _: Kind) void {}
+};
+
+fn ms(start_ns: u64, end_ns: u64) f64 {
+    return @as(f64, @floatFromInt(end_ns -| start_ns)) / 1_000_000.0;
 }
 
 pub fn main() !void {
     const allocator = std.heap.c_allocator;
+    const alloc_count: usize = 200_000;
+    const minor_count: usize = 100_000;
+
+    // ── Core Heap benchmarks ──────────────────────────────────────────────────
     var rt = BenchRT{};
     defer rt.roots.deinit(allocator);
-
     var heap = gc.Heap(BenchRT).init(allocator, &rt);
     defer heap.deinit();
     heap.setPayloadIndexEnabled(false);
 
     const N = BenchRT.Node;
-    const alloc_count: usize = 200_000;
 
-    // 1. Single-cell allocation throughput
-    const t0 = nowNs();
-    var head: ?*N = null;
-    for (0..alloc_count) |i| {
-        const node = try heap.createInit(N, .node, .{ .next = head, .payload = i });
-        head = node;
+    // 1. Single-cell allocation throughput (16 independent chains so parallel mark fans out)
+    const chains: usize = 16;
+    const per_chain: usize = alloc_count / chains;
+    const t0 = gc.monotonicNowNs();
+    for (0..chains) |c| {
+        var head: ?*N = null;
+        for (0..per_chain) |i| {
+            const node = try heap.createInit(N, .node, .{ .next = head, .payload = c * per_chain + i });
+            head = node;
+        }
+        if (head) |h| try rt.roots.append(allocator, h);
     }
-    const t1 = nowNs();
-    if (head) |h| try rt.roots.append(allocator, h);
+    const t1 = gc.monotonicNowNs();
 
-    // 2. Full STW mark-sweep (100% live)
-    const t2 = nowNs();
+    // 2. Full STW mark-sweep (1 thread, 200k live)
+    const t2 = gc.monotonicNowNs();
     heap.collect();
-    const t3 = nowNs();
+    const t3 = gc.monotonicNowNs();
 
-    // 3. Full STW compaction (200k live cells)
-    const t4 = nowNs();
+    // 3. Full STW parallel mark-sweep (4 threads, 200k live)
+    heap.setMarkThreads(4);
+    const t3a = gc.monotonicNowNs();
+    heap.collect();
+    const t3b = gc.monotonicNowNs();
+    heap.setMarkThreads(1);
+
+    // 4. Full STW compaction (200k live cells)
+    const t4 = gc.monotonicNowNs();
     const compacted = heap.collectAndCompact();
-    const t5 = nowNs();
+    const t5 = gc.monotonicNowNs();
 
-    // 4. Nursery minor cycle (100k young garbage over 200k old live cells)
+    // 5. Nursery minor cycle (100k young garbage over 200k old live cells)
     heap.setNurseryEnabled(true);
-    const minor_count: usize = 100_000;
-    const t6 = nowNs();
+    const t6 = gc.monotonicNowNs();
     var batch: [64]*N = undefined;
     var created: usize = 0;
     while (created < minor_count) {
@@ -93,36 +211,106 @@ pub fn main() !void {
         for (batch[0..got], 0..) |node, i| node.* = .{ .payload = created + i };
         created += got;
     }
-    const t7 = nowNs();
+    const t7 = gc.monotonicNowNs();
     heap.collectYoung();
-    const t8 = nowNs();
+    const t8 = gc.monotonicNowNs();
 
-    // 5. Full sweep of 200k dead cells
+    // 6. Incremental sweep of 200k dead cells (256 cells/step)
     rt.roots.clearRetainingCapacity();
-    const t9 = nowNs();
-    heap.collect();
-    const t10 = nowNs();
+    const t9 = gc.monotonicNowNs();
+    heap.startMarking();
+    while (!heap.markStep(1024)) {}
+    heap.finishMarkingIncrementalSweep();
+    var max_step_ns: u64 = 0;
+    var sweep_steps: usize = 0;
+    while (true) {
+        const s0 = gc.monotonicNowNs();
+        const done = heap.sweepStep(256);
+        const s1 = gc.monotonicNowNs();
+        const dt = s1 -| s0;
+        if (dt > max_step_ns) max_step_ns = dt;
+        sweep_steps += 1;
+        if (done) break;
+    }
+    const t10 = gc.monotonicNowNs();
+
+    // ── Mixed Leaf/Container noscan benchmark ─────────────────────────────────
+    var leaf_rt = LeafBenchRT{};
+    defer leaf_rt.roots.deinit(allocator);
+    var leaf_heap = gc.Heap(LeafBenchRT).init(allocator, &leaf_rt);
+    defer leaf_heap.deinit();
+    leaf_heap.setPayloadIndexEnabled(false);
+
+    const container_count: usize = 50_000;
+    var prev_box: ?*LeafBenchRT.Container = null;
+    for (0..container_count) |_| {
+        const l0 = try leaf_heap.createInit(LeafBenchRT.Leaf, .leaf, .{});
+        const l1 = try leaf_heap.createInit(LeafBenchRT.Leaf, .leaf, .{});
+        const l2 = try leaf_heap.createInit(LeafBenchRT.Leaf, .leaf, .{});
+        const box = try leaf_heap.createInit(LeafBenchRT.Container, .container, .{
+            .slots = .{ prev_box, l0, l1, l2 },
+        });
+        prev_box = box;
+    }
+    if (prev_box) |b| try leaf_rt.roots.append(allocator, b);
+    const tl0 = gc.monotonicNowNs();
+    leaf_heap.collect();
+    const tl1 = gc.monotonicNowNs();
+
+    // ── SlabPool owned-storage benchmark ──────────────────────────────────────
+    var slab_rt = SlabBenchRT{ .pool = gc.SlabPool.init(allocator) };
+    defer slab_rt.roots.deinit(allocator);
+    defer slab_rt.pool.deinit();
+    var slab_heap = gc.Heap(SlabBenchRT).init(slab_rt.pool.allocator(), &slab_rt);
+    defer slab_heap.deinit();
+    slab_heap.setNurseryEnabled(true);
+
+    const ts0 = gc.monotonicNowNs();
+    var sbatch: [64]*SlabBenchRT.Node = undefined;
+    var screated: usize = 0;
+    while (screated < minor_count) {
+        const want = @min(sbatch.len, minor_count - screated);
+        const got = try slab_heap.createBatch(SlabBenchRT.Node, .node, sbatch[0..want]);
+        for (sbatch[0..got], 0..) |node, i| node.* = .{ .payload = screated + i };
+        screated += got;
+    }
+    const ts1 = gc.monotonicNowNs();
+    slab_heap.collectYoung();
+    const ts2 = gc.monotonicNowNs();
 
     std.debug.print(
         \\zig-gc microbenchmarks:
-        \\  create ({d} cells):              {d:.2} ms
-        \\  full mark-sweep ({d} live):      {d:.2} ms
-        \\  collectAndCompact ({d} moved):   {d:.2} ms
-        \\  createBatch ({d} young):         {d:.2} ms
-        \\  minor collectYoung (0% survive): {d:.2} ms
-        \\  full sweep ({d} dead):           {d:.2} ms
+        \\  create ({d} cells):                     {d:.2} ms
+        \\  full mark-sweep 1-thread ({d} live):    {d:.2} ms
+        \\  full mark-sweep 4-thread ({d} live):    {d:.2} ms
+        \\  collectAndCompact ({d} moved):          {d:.2} ms
+        \\  createBatch ({d} young):                {d:.2} ms
+        \\  minor collectYoung (0% survive):        {d:.2} ms
+        \\  incremental sweep ({d} dead, {d} steps): {d:.2} ms (max step {d:.3} ms)
+        \\  isLeafKind 75%-leaf ({d} live):         {d:.2} ms
+        \\  SlabPool createBatch ({d} young):       {d:.2} ms
+        \\  SlabPool minor collectYoung (0% surv):  {d:.2} ms
         \\
     , .{
         alloc_count,
-        @as(f64, @floatFromInt(t1 - t0)) / 1_000_000.0,
+        ms(t0, t1),
         alloc_count,
-        @as(f64, @floatFromInt(t3 - t2)) / 1_000_000.0,
+        ms(t2, t3),
+        alloc_count,
+        ms(t3a, t3b),
         compacted.moved_cells,
-        @as(f64, @floatFromInt(t5 - t4)) / 1_000_000.0,
+        ms(t4, t5),
         minor_count,
-        @as(f64, @floatFromInt(t7 - t6)) / 1_000_000.0,
-        @as(f64, @floatFromInt(t8 - t7)) / 1_000_000.0,
+        ms(t6, t7),
+        ms(t7, t8),
         alloc_count,
-        @as(f64, @floatFromInt(t10 - t9)) / 1_000_000.0,
+        sweep_steps,
+        ms(t9, t10),
+        @as(f64, @floatFromInt(max_step_ns)) / 1_000_000.0,
+        container_count * 4,
+        ms(tl0, tl1),
+        minor_count,
+        ms(ts0, ts1),
+        ms(ts1, ts2),
     });
 }
