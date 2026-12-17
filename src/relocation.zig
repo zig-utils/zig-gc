@@ -10,6 +10,11 @@ pub const RelocationState = enum {
     rewritten,
 };
 
+pub const ForwardingEntry = struct {
+    new_payload: *anyopaque,
+    id: StableCellId,
+};
+
 pub fn RelocationRecord(comptime Kind: type) type {
     return struct {
         id: StableCellId,
@@ -29,30 +34,45 @@ pub fn RelocationVisitor(comptime Kind: type) type {
     return struct {
         const Record = RelocationRecord(Kind);
         records: []const Record,
-        index: *const std.AutoHashMapUnmanaged(usize, usize),
+        forwarding: *const std.AutoHashMapUnmanaged(usize, ForwardingEntry),
         min_old: usize = 0,
         max_old: usize = std.math.maxInt(usize),
 
-        pub fn resolve(self: *const @This(), old_payload: *anyopaque) *anyopaque {
+        pub inline fn resolve(self: *const @This(), old_payload: *anyopaque) *anyopaque {
             const addr = @intFromPtr(old_payload);
             if (addr < self.min_old or addr > self.max_old) return old_payload;
-            const record_index = self.index.get(addr) orelse return old_payload;
-            const record = &self.records[record_index];
-            std.debug.assert(record.old_payload == old_payload);
-            return record.new_payload;
+            const entry = self.forwarding.get(addr) orelse return old_payload;
+            return entry.new_payload;
         }
 
-        pub fn moved(self: *const @This(), old_payload: *anyopaque) bool {
+        /// Typed convenience wrapper over `resolve` avoiding manual `@ptrCast/@alignCast`.
+        pub inline fn resolveTyped(self: *const @This(), comptime T: type, old_payload: *T) *T {
+            return @ptrCast(@alignCast(self.resolve(@ptrCast(old_payload))));
+        }
+
+        /// Rewrite an optional typed pointer slot in-place if non-null.
+        pub inline fn resolveSlot(self: *const @This(), comptime T: type, slot: *?*T) void {
+            if (slot.*) |p| slot.* = self.resolveTyped(T, p);
+        }
+
+        /// Rewrite a contiguous slice of optional typed pointers in-place.
+        pub fn resolveSlice(self: *const @This(), comptime T: type, slice: []?*T) void {
+            for (slice) |*slot| {
+                if (slot.*) |p| slot.* = self.resolveTyped(T, p);
+            }
+        }
+
+        pub inline fn moved(self: *const @This(), old_payload: *anyopaque) bool {
             const addr = @intFromPtr(old_payload);
             if (addr < self.min_old or addr > self.max_old) return false;
-            return self.index.contains(addr);
+            return self.forwarding.contains(addr);
         }
 
         pub fn stableId(self: *const @This(), old_payload: *anyopaque) ?StableCellId {
             const addr = @intFromPtr(old_payload);
             if (addr < self.min_old or addr > self.max_old) return null;
-            const record_index = self.index.get(addr) orelse return null;
-            return self.records[record_index].id;
+            const entry = self.forwarding.get(addr) orelse return null;
+            return entry.id;
         }
     };
 }

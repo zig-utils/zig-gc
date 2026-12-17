@@ -467,6 +467,8 @@ pub fn Heap(comptime Binding: type) type {
         moving_minor_cycle: bool = false,
         minor_survivors: std.ArrayListUnmanaged(*Header) = .empty,
         minor_survivors_complete: bool = true,
+        minor_retired_owners: std.ArrayListUnmanaged(*Header) = .empty,
+        minor_had_remembered_targets: bool = false,
         collection_kind: CollectionKind = .full,
         remembered_owners: std.ArrayListUnmanaged(*Header) = .empty,
         remembered_targets: std.ArrayListUnmanaged(*Header) = .empty,
@@ -946,6 +948,7 @@ pub fn Heap(comptime Binding: type) type {
             std.debug.assert(self.weak_atomic_slots.capacity == 0);
             std.debug.assert(self.weak_containers.capacity == 0);
             std.debug.assert(self.minor_survivors.capacity == 0);
+            std.debug.assert(self.minor_retired_owners.capacity == 0);
             std.debug.assert(self.barrier_buf.capacity == 0);
             std.debug.assert(self.born_concurrent.capacity == 0);
             std.debug.assert(self.deferred_trace.capacity == 0);
@@ -1385,7 +1388,8 @@ pub fn Heap(comptime Binding: type) type {
             const concurrent_scratch_bytes = (self.barrier_buf.capacity +|
                 self.born_concurrent.capacity +|
                 self.deferred_trace.capacity +|
-                self.minor_survivors.capacity) *| @sizeOf(*Header);
+                self.minor_survivors.capacity +|
+                self.minor_retired_owners.capacity) *| @sizeOf(*Header);
             const shard_bytes = @sizeOf(@TypeOf(self.publication_shards));
             const total_bytes = header_bytes +| mark_stack_bytes +| weak_scratch_bytes +|
                 remembered_bytes +| payload_index_bytes +| addr_index_bytes +|
@@ -3348,7 +3352,7 @@ pub fn Heap(comptime Binding: type) type {
             selection: RelocationSelection,
             old_header: *Header,
             records: *std.ArrayListUnmanaged(RelocationRecordType),
-            index: *std.AutoHashMapUnmanaged(usize, usize),
+            forwarding: *std.AutoHashMapUnmanaged(usize, relocation_mod.ForwardingEntry),
             min_old: *usize,
             max_old: *usize,
             moved_bytes: *usize,
@@ -3368,7 +3372,6 @@ pub fn Heap(comptime Binding: type) type {
             std.debug.assert(new_header != @as(*anyopaque, @ptrCast(old_header)));
             std.debug.assert(@intFromPtr(new_header) % 16 == 0);
             const new_payload = payloadOf(@ptrCast(@alignCast(new_header)));
-            const record_index = records.items.len;
             const old_addr = @intFromPtr(old_payload);
             records.appendAssumeCapacity(.{
                 .id = old_header.stable_id,
@@ -3377,7 +3380,10 @@ pub fn Heap(comptime Binding: type) type {
                 .old_payload = old_payload,
                 .new_payload = new_payload,
             });
-            index.putAssumeCapacity(old_addr, record_index);
+            forwarding.putAssumeCapacity(old_addr, .{
+                .new_payload = new_payload,
+                .id = old_header.stable_id,
+            });
             if (old_addr < min_old.*) min_old.* = old_addr;
             if (old_addr > max_old.*) max_old.* = old_addr;
             moved_bytes.* += total;
@@ -3403,13 +3409,13 @@ pub fn Heap(comptime Binding: type) type {
 
             var records: std.ArrayListUnmanaged(RelocationRecordType) = .empty;
             defer records.deinit(self.aux);
-            var index: std.AutoHashMapUnmanaged(usize, usize) = .empty;
-            defer index.deinit(self.aux);
+            var forwarding: std.AutoHashMapUnmanaged(usize, relocation_mod.ForwardingEntry) = .empty;
+            defer forwarding.deinit(self.aux);
             records.ensureTotalCapacity(self.aux, candidate_bound) catch
                 return .{ .status = .out_of_memory };
             const index_capacity = std.math.cast(u32, candidate_bound) orelse
                 return .{ .status = .out_of_memory };
-            index.ensureTotalCapacity(self.aux, index_capacity) catch
+            forwarding.ensureTotalCapacity(self.aux, index_capacity) catch
                 return .{ .status = .out_of_memory };
 
             var moved_bytes: usize = 0;
@@ -3417,7 +3423,7 @@ pub fn Heap(comptime Binding: type) type {
             var max_old: usize = 0;
             if (selection == .minor_survivor and self.minor_survivors_complete) {
                 for (self.minor_survivors.items) |old_header| {
-                    if (!self.selectRelocationCandidate(selection, old_header, &records, &index, &min_old, &max_old, &moved_bytes)) {
+                    if (!self.selectRelocationCandidate(selection, old_header, &records, &forwarding, &min_old, &max_old, &moved_bytes)) {
                         for (records.items) |record|
                             self.releaseRelocationReservation(headerOf(record.new_payload), header_stride + record.size);
                         return .{ .status = .out_of_memory };
@@ -3426,7 +3432,7 @@ pub fn Heap(comptime Binding: type) type {
             } else {
                 var cells = self.cellIterator();
                 while (cells.next()) |old_header| {
-                    if (!self.selectRelocationCandidate(selection, old_header, &records, &index, &min_old, &max_old, &moved_bytes)) {
+                    if (!self.selectRelocationCandidate(selection, old_header, &records, &forwarding, &min_old, &max_old, &moved_bytes)) {
                         for (records.items) |record|
                             self.releaseRelocationReservation(headerOf(record.new_payload), header_stride + record.size);
                         return .{ .status = .out_of_memory };
@@ -3460,19 +3466,44 @@ pub fn Heap(comptime Binding: type) type {
 
             const visitor = RelocationVisitorType{
                 .records = records.items,
-                .index = &index,
+                .forwarding = &forwarding,
                 .min_old = min_old,
                 .max_old = max_old,
             };
             Binding.relocateRoots(self.ctx, &visitor);
-            // Pinned cells can still point at moved cells, so rewrite the
-            // complete live graph. Moved cells are visited at their copied
-            // destination; pinned cells remain at their original address.
-            var rewrite_cells = self.cellIterator();
-            while (rewrite_cells.next()) |old_header| {
-                if (isLeafKind(old_header.kind)) continue;
-                const current_payload = visitor.resolve(payloadOf(old_header));
-                Binding.relocateCell(self.ctx, current_payload, old_header.kind, &visitor);
+            // For moving minor collections with complete survivor/card tracking
+            // (and no un-owned child-only remembered targets), only young
+            // survivors, remembered owners, and owners whose cards retired this
+            // cycle can point at moved young cells — keeping rewrites O(young +
+            // remembered) instead of scanning the entire old generation!
+            if (selection == .minor_survivor and self.minor_survivors_complete and !self.minor_had_remembered_targets) {
+                for (self.minor_survivors.items) |old_header| {
+                    if (isLeafKind(old_header.kind)) continue;
+                    const current_payload = visitor.resolve(payloadOf(old_header));
+                    Binding.relocateCell(self.ctx, current_payload, old_header.kind, &visitor);
+                }
+                for (self.remembered_owners.items) |owner_header| {
+                    if (owner_header.magic != header_magic) continue;
+                    // Newly promoted survivors are already in `minor_survivors`.
+                    if (headerFlagLoad(owner_header, header_minor_survivor, .monotonic)) continue;
+                    if (isLeafKind(owner_header.kind)) continue;
+                    Binding.relocateCell(self.ctx, payloadOf(owner_header), owner_header.kind, &visitor);
+                }
+                for (self.minor_retired_owners.items) |retired_header| {
+                    if (retired_header.magic != header_magic) continue;
+                    if (isLeafKind(retired_header.kind)) continue;
+                    Binding.relocateCell(self.ctx, payloadOf(retired_header), retired_header.kind, &visitor);
+                }
+            } else {
+                // Pinned cells can still point at moved cells, so rewrite the
+                // complete live graph. Moved cells are visited at their copied
+                // destination; pinned cells remain at their original address.
+                var rewrite_cells = self.cellIterator();
+                while (rewrite_cells.next()) |old_header| {
+                    if (isLeafKind(old_header.kind)) continue;
+                    const current_payload = visitor.resolve(payloadOf(old_header));
+                    Binding.relocateCell(self.ctx, current_payload, old_header.kind, &visitor);
+                }
             }
             if (selection == .minor_survivor) self.rewriteRememberedAfterRelocation(&visitor);
             for (records.items) |*record| record.state = .rewritten;
@@ -3585,6 +3616,9 @@ pub fn Heap(comptime Binding: type) type {
             }
             self.moving_minor_cycle = moving;
             defer self.moving_minor_cycle = false;
+            self.minor_had_remembered_targets = false;
+            self.minor_retired_owners.clearRetainingCapacity();
+            self.minor_survivors_complete = true;
             self.beginMarkAttempt();
             self.last_minor_moved_cells = 0;
             self.last_minor_moved_bytes = 0;
@@ -3665,6 +3699,7 @@ pub fn Heap(comptime Binding: type) type {
                     traceMinorCell(&v, h);
                 }
             }
+            self.minor_had_remembered_targets = self.remembered_targets.items.len != 0;
             for (self.remembered_targets.items) |h| v.mark(payloadOf(h));
             while (self.mark_stack.pop()) |h| {
                 if (self.mark_stack.items.len != 0)
@@ -3752,6 +3787,15 @@ pub fn Heap(comptime Binding: type) type {
                     kept += 1;
                 } else {
                     headerFlagClearPlain(h, header_remembered_owner);
+                    // During a moving minor cycle, this old owner may still
+                    // point at a young child being promoted AND relocated this
+                    // cycle — record it so the O(young+remembered) rewrite pass
+                    // updates its pointers before retirement completes.
+                    if (self.moving_minor_cycle and self.minor_survivors_complete) {
+                        self.minor_retired_owners.append(self.aux, h) catch {
+                            self.minor_survivors_complete = false;
+                        };
+                    }
                 }
             }
             self.remembered_owners.items.len = kept;
@@ -3780,8 +3824,10 @@ pub fn Heap(comptime Binding: type) type {
                     headerFlagClearPlain(header, header_minor_survivor);
             }
             self.minor_survivors.clearRetainingCapacity();
+            self.minor_retired_owners.clearRetainingCapacity();
             self.minor_survivors_complete = true;
             self.trimEmptyScratchList(*Header, &self.minor_survivors);
+            self.trimEmptyScratchList(*Header, &self.minor_retired_owners);
         }
 
         // ---- Concurrent marking (M3) -------------------------------------
@@ -4307,7 +4353,8 @@ pub fn Heap(comptime Binding: type) type {
             // 4. sweep the white cells.
             if (minor and self.moving_minor_cycle) {
                 self.minor_survivors.clearRetainingCapacity();
-                self.minor_survivors_complete = true;
+                // Preserve any `minor_survivors_complete = false` set when
+                // `minor_retired_owners` failed to grow during pruning.
             }
             var cycle_young_bytes: usize = 0;
             var cycle_reclaimed_young_bytes: usize = 0;
@@ -4611,6 +4658,7 @@ pub fn Heap(comptime Binding: type) type {
             self.weak_atomic_slots.deinit(self.aux);
             self.weak_containers.deinit(self.aux);
             self.minor_survivors.deinit(self.aux);
+            self.minor_retired_owners.deinit(self.aux);
             self.addr_index.deinit(self.aux);
             self.barrier_buf.deinit(self.aux);
             self.born_concurrent.deinit(self.aux);

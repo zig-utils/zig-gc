@@ -41,13 +41,26 @@ test "relocation visitor resolves moved cells and preserves pinned cells" {
         .old_payload = &old_object,
         .new_payload = &new_object,
     }};
-    var index: std.AutoHashMapUnmanaged(usize, usize) = .empty;
-    defer index.deinit(std.testing.allocator);
-    try index.put(std.testing.allocator, @intFromPtr(&old_object), 0);
-    const visitor = Visitor{ .records = &records, .index = &index };
+    const ForwardingEntry = @import("relocation.zig").ForwardingEntry;
+    var forwarding: std.AutoHashMapUnmanaged(usize, ForwardingEntry) = .empty;
+    defer forwarding.deinit(std.testing.allocator);
+    try forwarding.put(std.testing.allocator, @intFromPtr(&old_object), .{
+        .new_payload = &new_object,
+        .id = .init(17),
+    });
+    const visitor = Visitor{ .records = &records, .forwarding = &forwarding };
 
     try std.testing.expectEqual(@as(*anyopaque, &new_object), visitor.resolve(&old_object));
     try std.testing.expectEqual(@as(*anyopaque, &pinned_string), visitor.resolve(&pinned_string));
+    try std.testing.expectEqual(&new_object, visitor.resolveTyped(u64, &old_object));
+    var slot: ?*u64 = &old_object;
+    visitor.resolveSlot(u64, &slot);
+    try std.testing.expectEqual(@as(?*u64, &new_object), slot);
+    var slice = [_]?*u64{ &old_object, null, &pinned_string };
+    visitor.resolveSlice(u64, &slice);
+    try std.testing.expectEqual(@as(?*u64, &new_object), slice[0]);
+    try std.testing.expectEqual(@as(?*u64, null), slice[1]);
+    try std.testing.expectEqual(@as(?*u64, &pinned_string), slice[2]);
     try std.testing.expect(visitor.moved(&old_object));
     try std.testing.expect(!visitor.moved(&pinned_string));
     try std.testing.expectEqual(@as(u64, 17), @backingInt(visitor.stableId(&old_object).?));
