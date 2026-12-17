@@ -424,17 +424,17 @@ pub fn Heap(comptime Binding: type) type {
         /// `all`, keeping minor whiten/weak/sweep strictly O(young) instead of
         /// scanning every old cell in owned storage.
         young_all: ?*Header = null,
-        /// Exact live-payload index for broad "maybe managed" barrier/root
-        /// inputs. The all-list remains authoritative; this map is a fast path
-        /// maintained under `alloc_lock` alongside `all`. If it ever cannot grow,
-        /// lookup falls back to the all-list walk, preserving the same safety
-        /// semantics for wild/stale pointers.
-        payload_index: std.AutoHashMapUnmanaged(usize, *Header) = .empty,
+        /// Exact live-payload set for broad "maybe managed" barrier/root
+        /// inputs. The all-list remains authoritative; this set is a fast path
+        /// maintained under `alloc_lock` alongside `all`. Storing only the
+        /// payload address halves memory vs storing `*Header` (`payload - 32`).
+        payload_index: std.AutoHashMapUnmanaged(usize, void) = .empty,
         /// True while every non-owned live cell is guaranteed present in
-        /// `payload_index`. Only a `put` OOM clears this flag, allowing
-        /// negative lookups in `headerForPayload` to return in O(1) without
-        /// walking the entire heap under `alloc_lock`.
+        /// `payload_index`. Only a `put` OOM or disabling the index clears
+        /// this flag, allowing negative lookups in `headerForPayload` to
+        /// return in O(1) without walking the entire heap under `alloc_lock`.
         payload_index_complete: bool = true,
+        payload_index_enabled: bool = true,
         /// Large owned batches may publish through one stable per-thread shard
         /// without acquiring or modifying a heap-wide word. Collectors close
         /// this read-mostly gate and drain active publishers before folding the
@@ -453,6 +453,12 @@ pub fn Heap(comptime Binding: type) type {
         /// slots, these may be read or cleared while marking is active, so the
         /// collector snapshots with acquire and clears with a compare-exchange.
         weak_atomic_slots: std.ArrayListUnmanaged(*std.atomic.Value(?*anyopaque)) = .empty,
+        /// Marked weak containers collected during tracing when the binding
+        /// supplies `isWeakContainer(kind)`, avoiding full-heap walks on every
+        /// ephemeron fixpoint iteration and `afterWeak` pass.
+        weak_containers: std.ArrayListUnmanaged(*Header) = .empty,
+        last_weak_slots_peak: usize = 0,
+        last_weak_atomic_slots_peak: usize = 0,
         marked_count: usize = 0,
         collections: usize = 0,
         full_collections: usize = 0,
@@ -920,6 +926,24 @@ pub fn Heap(comptime Binding: type) type {
         /// shared-state bookkeeping runs under `alloc_lock`. `backing` must be
         /// thread-safe. Leave off (default) for the single-GIL'd-mutator model so
         /// allocation pays no lock.
+        /// Enable or disable maintaining the generic `payload_index` hash set.
+        /// Precise embedders that never call tolerant barriers or `isManaged`
+        /// (and do not use owned slab storage) can disable this to eliminate
+        /// per-allocation hash set overhead. Any tolerant query still falls
+        /// back safely to `headerForPayloadSlowLocked`.
+        pub fn setPayloadIndexEnabled(self: *Self, enabled: bool) void {
+            std.debug.assert(!self.marking.load(.acquire));
+            if (self.syncAllocMetadata()) self.lockAlloc();
+            defer if (self.syncAllocMetadata()) self.unlockAlloc();
+            self.payload_index_enabled = enabled;
+            if (!enabled) {
+                self.payload_index.clearAndFree(self.backing);
+                self.payload_index_complete = false;
+            } else if (self.live_cells == 0) {
+                self.payload_index_complete = true;
+            }
+        }
+
         pub fn setParallel(self: *Self, parallel: bool) void {
             self.parallel = parallel;
         }
@@ -1360,7 +1384,7 @@ pub fn Heap(comptime Binding: type) type {
                 }
                 if (self.bindingAllCellsUseOwnedStorage()) return null;
             }
-            if (self.payload_index.get(addr)) |h| return h;
+            if (self.payload_index.contains(addr)) return candidate;
             if (self.payload_index_complete) return null;
             return self.headerForPayloadSlowLocked(payload);
         }
@@ -1376,14 +1400,14 @@ pub fn Heap(comptime Binding: type) type {
         }
 
         fn indexPayloadLocked(self: *Self, h: *Header) void {
-            if (self.bindingUsesOwnedCellStorage(header_stride + headerPayloadSize(h))) return;
-            self.payload_index.put(self.backing, payloadKey(payloadOf(h)), h) catch {
+            if (!self.payload_index_enabled or self.bindingUsesOwnedCellStorage(header_stride + headerPayloadSize(h))) return;
+            self.payload_index.put(self.backing, payloadKey(payloadOf(h)), {}) catch {
                 self.payload_index_complete = false;
             };
         }
 
         fn unindexPayloadLocked(self: *Self, h: *Header) void {
-            if (self.bindingUsesOwnedCellStorage(header_stride + headerPayloadSize(h))) return;
+            if (!self.payload_index_enabled or self.bindingUsesOwnedCellStorage(header_stride + headerPayloadSize(h))) return;
             _ = self.payload_index.remove(payloadKey(payloadOf(h)));
         }
 
@@ -1705,7 +1729,9 @@ pub fn Heap(comptime Binding: type) type {
                     private_tail.?.next = self.all;
                     self.all = private_head;
                 }
-                if (!self.bindingUsesOwnedCellStorage(total)) {
+                if (self.payload_index_enabled and !self.bindingUsesOwnedCellStorage(total)) {
+                    if (std.math.cast(u32, out.len)) |n|
+                        self.payload_index.ensureUnusedCapacity(self.backing, n) catch {};
                     for (out) |payload| self.indexPayloadLocked(headerOf(payload));
                 }
                 self.live_cells += out.len;
@@ -1730,6 +1756,10 @@ pub fn Heap(comptime Binding: type) type {
                 return out.len;
             } else {
                 const born_grey = self.marking.load(.acquire);
+                if (self.payload_index_enabled and !self.bindingUsesOwnedCellStorage(total)) {
+                    if (std.math.cast(u32, out.len)) |n|
+                        self.payload_index.ensureUnusedCapacity(self.backing, n) catch {};
+                }
                 for (out) |payload| {
                     const h = headerOf(payload);
                     const published = self.publishCellLocked(T, kind, h, born_grey, false);
@@ -1971,6 +2001,28 @@ pub fn Heap(comptime Binding: type) type {
             self.startMarkingInternal();
         }
 
+        inline fn noteWeakContainer(self: *Self, h: *Header) void {
+            if (comptime @hasDecl(Binding, "isWeakContainer")) {
+                if (Binding.isWeakContainer(h.kind)) {
+                    self.weak_containers.append(self.aux, h) catch self.noteMarkWorkFailure();
+                }
+            }
+        }
+
+        inline fn bindingHasWeakWork(self: *Self) bool {
+            return if (@hasDecl(Binding, "hasWeakWork")) Binding.hasWeakWork(self.ctx) else true;
+        }
+
+        fn reserveConcurrentWeakScratch(self: *Self) void {
+            if (!self.bindingHasWeakWork()) return;
+            const weak_bound = @max(self.live_cells, self.last_weak_slots_peak);
+            const atomic_bound = @max(self.live_cells, self.last_weak_atomic_slots_peak);
+            self.lockWeak();
+            defer self.unlockWeak();
+            self.weak_slots.ensureTotalCapacity(self.aux, weak_bound) catch self.noteMarkWorkFailure();
+            self.weak_atomic_slots.ensureTotalCapacity(self.aux, atomic_bound) catch self.noteMarkWorkFailure();
+        }
+
         fn startMarkingInternal(self: *Self) void {
             self.beginMarkAttempt();
             self.publishCollectionPhase(.full_prepare_begin);
@@ -1985,28 +2037,13 @@ pub fn Heap(comptime Binding: type) type {
             }
             self.marked_count = 0;
             self.mark_stack.clearRetainingCapacity();
+            self.weak_containers.clearRetainingCapacity();
             // Reserve the mark stack to the live-cell count up front — the grey
-            // set can never exceed it (each cell is greyed at most once). A
-            // *concurrent* marker then appends into this pre-allocated buffer for
-            // the whole cycle without reallocating from `aux`, so its writes never
-            // reuse a page the mutator just freed from a side-store (e.g. a
-            // growing WeakMap's `weak_entries`) mid-mark — the cross-thread
-            // allocator page-reuse ThreadSanitizer flags on the no-GIL concurrent
-            // path. Reserved before roots are traced (still at the safepoint) so
-            // even the initial root push is covered. Cells born during the cycle
-            // are folded in at the world-stopped finish, where a grow is safe.
+            // set can never exceed it (each cell is greyed at most once).
             self.mark_stack.ensureTotalCapacity(self.aux, self.live_cells) catch self.noteMarkWorkFailure();
             self.lockWeak();
             self.weak_slots.clearRetainingCapacity();
             self.weak_atomic_slots.clearRetainingCapacity();
-            // Weak-slot registration can run while a concurrent marker traces
-            // object cells and mutators grow their own side storage. Reserve the
-            // per-cycle scratch up front, at the safepoint, so `markWeak` never
-            // reallocates from `aux` mid-mark and reuses a page concurrently with
-            // a mutator's object-backing write (the same allocator-reuse TSan
-            // class the mark-stack reservation avoids).
-            self.weak_slots.ensureTotalCapacity(self.aux, self.live_cells) catch self.noteMarkWorkFailure();
-            self.weak_atomic_slots.ensureTotalCapacity(self.aux, self.live_cells) catch self.noteMarkWorkFailure();
             self.unlockWeak();
             self.addr_index_built = false;
             self.marking.store(true, .release);
@@ -2030,6 +2067,7 @@ pub fn Heap(comptime Binding: type) type {
             while (self.mark_stack.pop()) |h| {
                 if (self.mark_stack.items.len != 0)
                     @prefetch(self.mark_stack.items[self.mark_stack.items.len - 1], .{ .rw = .read, .locality = 1 });
+                self.noteWeakContainer(h);
                 Binding.trace(payloadOf(h), h.kind, &v);
                 n += 1;
                 if (budget != 0 and n >= budget) return self.mark_stack.items.len == 0;
@@ -2056,6 +2094,7 @@ pub fn Heap(comptime Binding: type) type {
                 while (self.mark_stack.pop()) |h| {
                     if (self.mark_stack.items.len != 0)
                         @prefetch(self.mark_stack.items[self.mark_stack.items.len - 1], .{ .rw = .read, .locality = 1 });
+                    self.noteWeakContainer(h);
                     Binding.trace(payloadOf(h), h.kind, &v);
                 }
             }
@@ -2332,15 +2371,11 @@ pub fn Heap(comptime Binding: type) type {
             self.young_marks_clear = false;
             self.marked_count = 0;
             self.mark_stack.clearRetainingCapacity();
+            self.weak_containers.clearRetainingCapacity();
             self.mark_stack.ensureTotalCapacity(self.aux, self.young_cells) catch self.noteMarkWorkFailure();
             self.lockWeak();
             self.weak_slots.clearRetainingCapacity();
             self.weak_atomic_slots.clearRetainingCapacity();
-            // A minor cycle can still trace old roots/remembered owners that
-            // register weak slots, so reserve to the full live-cell bound rather
-            // than only the young-cell count.
-            self.weak_slots.ensureTotalCapacity(self.aux, self.live_cells) catch self.noteMarkWorkFailure();
-            self.weak_atomic_slots.ensureTotalCapacity(self.aux, self.live_cells) catch self.noteMarkWorkFailure();
             self.unlockWeak();
             self.addr_index_built = false;
             self.marking.store(true, .release);
@@ -2374,13 +2409,16 @@ pub fn Heap(comptime Binding: type) type {
             // without holding the non-reentrant `remember_lock` across
             // `Binding.trace` callbacks.
             for (self.remembered_owners.items) |h| {
-                if (h.magic == header_magic and !headerFlagLoad(h, header_young, .monotonic))
+                if (h.magic == header_magic and !headerFlagLoad(h, header_young, .monotonic)) {
+                    self.noteWeakContainer(h);
                     traceMinorCell(&v, h);
+                }
             }
             for (self.remembered_targets.items) |h| v.mark(payloadOf(h));
             while (self.mark_stack.pop()) |h| {
                 if (self.mark_stack.items.len != 0)
                     @prefetch(self.mark_stack.items[self.mark_stack.items.len - 1], .{ .rw = .read, .locality = 1 });
+                self.noteWeakContainer(h);
                 traceMinorCell(&v, h);
             }
             if (self.markWorkPublicationFailed()) {
@@ -2491,6 +2529,7 @@ pub fn Heap(comptime Binding: type) type {
         /// then flips `concurrent` on so mutators route through `barrier_buf`.
         pub fn beginConcurrentMark(self: *Self) void {
             self.startMarkingInternal(); // whiten + trace roots into mark_stack
+            self.reserveConcurrentWeakScratch();
             self.barrier_buf.clearRetainingCapacity();
             // Every pre-existing cell can win the white->grey claim at most
             // once. Reserve that exact upper bound before mutators resume so
@@ -2554,21 +2593,15 @@ pub fn Heap(comptime Binding: type) type {
             }
             self.marked_count = 0;
             self.mark_stack.clearRetainingCapacity();
-            // Pre-reserve the mark stack to the live-cell count (see the note in
-            // `startMarking`): the concurrent/parallel marker then appends into
-            // it for the whole cycle without reallocating from `aux`, so its
-            // writes never reuse a page a mutator just freed from a side-store
-            // mid-mark — the cross-thread allocator page-reuse TSan flags.
+            self.weak_containers.clearRetainingCapacity();
+            // Pre-reserve the mark stack to the live-cell count so the
+            // concurrent/parallel marker never reallocates from `aux` mid-mark.
             self.mark_stack.ensureTotalCapacity(self.aux, self.live_cells) catch self.noteMarkWorkFailure();
             self.lockWeak();
             self.weak_slots.clearRetainingCapacity();
             self.weak_atomic_slots.clearRetainingCapacity();
-            // See `startMarking`: weak-slot scratch is marker-side state, but it
-            // must not allocate from `aux` while parallel mutators are growing
-            // object backing stores.
-            self.weak_slots.ensureTotalCapacity(self.aux, self.live_cells) catch self.noteMarkWorkFailure();
-            self.weak_atomic_slots.ensureTotalCapacity(self.aux, self.live_cells) catch self.noteMarkWorkFailure();
             self.unlockWeak();
+            self.reserveConcurrentWeakScratch();
             self.barrier_buf.clearRetainingCapacity();
             self.barrier_buf.ensureTotalCapacity(self.aux, self.live_cells) catch self.noteMarkWorkFailure();
             self.born_concurrent.clearRetainingCapacity();
@@ -2596,6 +2629,7 @@ pub fn Heap(comptime Binding: type) type {
             while (self.mark_stack.pop()) |h| {
                 if (self.mark_stack.items.len != 0)
                     @prefetch(self.mark_stack.items[self.mark_stack.items.len - 1], .{ .rw = .read, .locality = 1 });
+                self.noteWeakContainer(h);
                 Binding.trace(payloadOf(h), h.kind, &v);
             }
             self.lockBarrier();
@@ -2630,12 +2664,16 @@ pub fn Heap(comptime Binding: type) type {
             // Cells whose tracing was deferred (mutable storage unsafe to read
             // mid-mark) are traced now — world stopped, storage stable. They are
             // already marked; trace discovers their (possibly white) children.
-            for (self.deferred_trace.items) |h| Binding.trace(payloadOf(h), h.kind, &v);
+            for (self.deferred_trace.items) |h| {
+                self.noteWeakContainer(h);
+                Binding.trace(payloadOf(h), h.kind, &v);
+            }
             self.deferred_trace.clearRetainingCapacity();
             Binding.traceRoots(self.ctx, &v); // catch cells moved onto a root mid-mark
             while (self.mark_stack.pop()) |h| {
                 if (self.mark_stack.items.len != 0)
                     @prefetch(self.mark_stack.items[self.mark_stack.items.len - 1], .{ .rw = .read, .locality = 1 });
+                self.noteWeakContainer(h);
                 Binding.trace(payloadOf(h), h.kind, &v);
             }
             if (self.markWorkPublicationFailed()) {
@@ -2710,6 +2748,7 @@ pub fn Heap(comptime Binding: type) type {
                 while (self.mark_stack.pop()) |h| {
                     if (self.mark_stack.items.len != 0)
                         @prefetch(self.mark_stack.items[self.mark_stack.items.len - 1], .{ .rw = .read, .locality = 1 });
+                    self.noteWeakContainer(h);
                     Binding.trace(payloadOf(h), h.kind, &v);
                 }
                 self.lockBarrier();
@@ -2818,6 +2857,7 @@ pub fn Heap(comptime Binding: type) type {
             self.aborted_collections += 1;
             self.unlockAlloc();
             self.mark_stack.clearRetainingCapacity();
+            self.weak_containers.clearRetainingCapacity();
             self.lockWeak();
             self.weak_slots.clearRetainingCapacity();
             self.weak_atomic_slots.clearRetainingCapacity();
@@ -2873,7 +2913,7 @@ pub fn Heap(comptime Binding: type) type {
             // are empty, and avoiding their all-list walks is material for
             // allocation-heavy nursery cycles. Bindings without the hook keep
             // the original unconditional behavior.
-            const has_weak_work = if (@hasDecl(Binding, "hasWeakWork")) Binding.hasWeakWork(self.ctx) else true;
+            const has_weak_work = self.bindingHasWeakWork();
             if (has_weak_work) {
                 // 2b. Ephemerons (WeakMap-style edges): if a marked table has a
                 // marked key, its value becomes strong. Iterate to a fixed point
@@ -2881,7 +2921,13 @@ pub fn Heap(comptime Binding: type) type {
                 if (@hasDecl(Binding, "traceEphemeron")) {
                     while (true) {
                         const before = self.marked_count;
-                        if (minor) {
+                        if (comptime @hasDecl(Binding, "isWeakContainer")) {
+                            var i: usize = 0;
+                            while (i < self.weak_containers.items.len) : (i += 1) {
+                                const h = self.weak_containers.items[i];
+                                if (h.magic == header_magic) self.traceEphemeronOf(v, h);
+                            }
+                        } else if (minor) {
                             var young = young_list_head;
                             while (young) |h| : (young = h.next) {
                                 if (!headerFlagLoad(h, header_young, .monotonic)) break;
@@ -2899,6 +2945,7 @@ pub fn Heap(comptime Binding: type) type {
                             }
                         }
                         while (self.mark_stack.pop()) |h| {
+                            self.noteWeakContainer(h);
                             if (minor) traceMinorCell(v, h) else Binding.trace(payloadOf(h), h.kind, v);
                         }
                         if (self.marked_count == before) break;
@@ -2914,6 +2961,8 @@ pub fn Heap(comptime Binding: type) type {
                 // 3. weak edges whose target died are cleared *before* the
                 // sweep frees it, so no slot ever dangles.
                 self.lockWeak();
+                self.last_weak_slots_peak = @max(self.last_weak_slots_peak, self.weak_slots.items.len);
+                self.last_weak_atomic_slots_peak = @max(self.last_weak_atomic_slots_peak, self.weak_atomic_slots.items.len);
                 for (self.weak_slots.items) |slot| {
                     if (slot.*) |target| {
                         if (!self.isLive(target)) slot.* = null;
@@ -2934,7 +2983,11 @@ pub fn Heap(comptime Binding: type) type {
                 if (@hasDecl(Binding, "afterWeakRoots")) Binding.afterWeakRoots(self.ctx);
 
                 if (@hasDecl(Binding, "afterWeak")) {
-                    if (minor) {
+                    if (comptime @hasDecl(Binding, "isWeakContainer")) {
+                        for (self.weak_containers.items) |h| {
+                            if (h.magic == header_magic) self.afterWeakOf(h);
+                        }
+                    } else if (minor) {
                         var young = young_list_head;
                         while (young) |h| : (young = h.next) {
                             if (!headerFlagLoad(h, header_young, .monotonic)) break;
@@ -3194,6 +3247,16 @@ pub fn Heap(comptime Binding: type) type {
 
         fn trimCollectorScratch(self: *Self) void {
             self.trimEmptyScratchList(*Header, &self.mark_stack);
+            self.weak_containers.clearRetainingCapacity();
+            self.trimEmptyScratchList(*Header, &self.weak_containers);
+            self.addr_index.clearRetainingCapacity();
+            self.addr_index_built = false;
+            self.trimEmptyScratchList(AddrEntry, &self.addr_index);
+            if (self.payload_index.count() == 0 and
+                self.payload_index.capacity() > self.retainedScratchEntryLimit())
+            {
+                self.payload_index.clearAndFree(self.backing);
+            }
             self.lockWeak();
             self.weak_slots.clearRetainingCapacity();
             self.weak_atomic_slots.clearRetainingCapacity();
@@ -3245,6 +3308,7 @@ pub fn Heap(comptime Binding: type) type {
             self.mark_stack.deinit(self.aux);
             self.weak_slots.deinit(self.aux);
             self.weak_atomic_slots.deinit(self.aux);
+            self.weak_containers.deinit(self.aux);
             self.addr_index.deinit(self.aux);
             self.barrier_buf.deinit(self.aux);
             self.born_concurrent.deinit(self.aux);
