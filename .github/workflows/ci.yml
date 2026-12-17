@@ -49,6 +49,8 @@ jobs:
         run: zig build test -Dlink-libc=false
       - name: Cross-compile 32-bit target check
         run: zig build build-tests -Dtarget=x86-linux-musl
+      - name: Benchmark smoke check
+        run: zig build bench
 
   tsan:
     runs-on: ubuntu-latest

@@ -95,6 +95,7 @@ conservative interior lookups, unbarriered old kinds, and allocation recovery:
 
 ```zig
 fn isLeafKind(kind: Kind) bool;
+fn needsFinalize(kind: Kind) bool;
 fn freeCellStorageBatch(ctx: *B, total: usize, allocations: []*anyopaque) void;
 fn recoverAllocationFailure(ctx: *B) bool;
 fn traceOldOnMinor(kind: Kind) bool;
@@ -108,25 +109,32 @@ kind contain no GC pointers (e.g. strings, typed arrays, boxed floats). Leaf
 cells are marked black immediately without pushing onto the mark stack, deferred
 concurrent worklists, or barrier buffers, and skip `relocateCell`,
 `verifyRelocationCell`, and old-container carding on promotion.
+Returning `false` from `needsFinalize(kind)` skips calling `finalize` during
+sweep and teardown for plain cells with no native resources.
 
-### Built-in helpers: `SlabPool`, `RootStack`, and `PhaseTracker`
+### Built-in helpers: `SlabPool`, `RootStack`/`GlobalRoots`, and `PhaseTracker`
 
 - **`gc.SlabPool`** — a ready-to-use 64 KiB-aligned size-class slab pool
-  (`32 B..1024 B`) that implements the full owned-storage contract
-  (`usesOwnedCellStorage`, `ownsCellAllocation`, `classifyConservativeInterior`,
-  `ownedCellIterator`, `allocateCellBatch`, `publishCellAllocation`,
-  `publishCellAllocationBatch`, `unpublishCellAllocation`,
-  `freeCellStorageBatch`, and the relocation reservation/commit hooks) with
-  O(1) bitmask chunk lookup, separate allocation/live bitmaps, and automatic
-  empty-chunk reclamation.
-- **`gc.RootStack` / `gc.RootHandle(T)`** — an intrusive stack-allocated
-  RAII root list (`root_stack.push(T, ptr)` + `defer handle.deinit()`) with
-  `traceRoots(v)` and `relocateRoots(v)` helpers so native C/Zig frames stay
-  rooted and automatically update pointers across compaction without heap
-  allocations.
+  (`32 B..1024 B`, plus tracked direct ownership for `> 1024 B` cells) that
+  implements the full owned-storage contract (`usesOwnedCellStorage`,
+  `allCellsUseOwnedStorage`, `ownsCellAllocation`,
+  `classifyConservativeInterior`, `ownedCellIterator`, `allocateCellBatch`,
+  `publishCellAllocation`, `publishCellAllocationBatch`,
+  `unpublishCellAllocation`, `freeCellStorageBatch`, and relocation
+  reservation/commit hooks) with O(1) partial-chunk lists, division-free
+  reciprocal slot indexing, per-size-class locks, atomic live bitmaps,
+  `stats()`, and `trimIdleChunks()`.
+- **`gc.RootStack` / `gc.RootHandle(T)` / `gc.RootArray(N)` / `gc.GlobalRoots`** —
+  intrusive zero-allocation stack-frame roots (single or batched `N`-slot
+  arrays) plus out-of-order persistent generational `GlobalRoots` handles with
+  `traceRoots(v)`, `relocateRoots(v)`, and `verifyRelocationRoots(v)` so native
+  C/Zig frames and long-lived handles stay rooted and update in-place across
+  compaction.
 - **`gc.PhaseTracker`** — plugs directly into `collectionPhaseBoundary` to
-  aggregate per-phase durations (`full_prepare_ns`, `full_trace_ns`,
-  `full_sweep_ns`, `minor_*_ns`, `max_pause_ns`) using `gc.monotonicNowNs()`
+  aggregate per-phase durations (`full_*_ns`, `minor_*_ns`,
+  `max_full_pause_ns`, `max_minor_pause_ns`) and zero-allocation recent pause
+  percentiles (`percentilePauseNs(50/95/99)`) using portable
+  `gc.monotonicNowNs()` (POSIX libc, non-libc Linux syscall, and Windows QPC)
   or a custom clock function.
 
 An embedder whose backing allocator can reserve several equal-size slabs under
@@ -202,11 +210,15 @@ fn relocateCell(ctx: *B, cell: *anyopaque, kind: Kind, v: anytype) void;
 
 `canRelocate` may pin any cell (`canRelocateYoung` overrides candidate selection
 for moving minor cycles via `setMovingNurseryEnabled(true)` and
-`collectYoungAndCompact()`). Both rewrite hooks must replace every pointer
-with `v.resolve(old)`; the resolver returns the destination for a moved cell and
-the original address for a pinned cell. Pinned cells are still passed to
-`relocateCell` because they may point at moved children. The collector exposes
-`StableCellId`, `RelocationRecord`, and `RelocationVisitor` for plan auditing.
+`collectYoungAndCompact()`, which rewrites only roots, young survivors, and
+remembered/retired owners in O(young + remembered)). Both rewrite hooks must
+replace every pointer with `v.resolve(old)` (or typed helpers
+`v.resolveTyped(T, ptr)`, `v.resolveSlot(T, &opt_ptr)`,
+`v.resolveSlice(T, slice)`); the resolver returns the destination for a moved
+cell and the original address for a pinned cell. Pinned cells are still passed
+to `relocateCell` because they may point at moved children. The collector
+exposes `StableCellId`, `RelocationRecord`, and `RelocationVisitor` for plan
+auditing.
 
 Bindings may also opt into a paired post-commit audit while forwarding records
 are still live:
@@ -263,7 +275,7 @@ const count = try heap.createBatch(MyObject, .object, &objects); // one metadata
 for (objects[0..count]) |item| item.* = .{ ... }; // initialize before a safepoint
 
 heap.writeBarrierFromManaged(obj, ready); // exact fast barrier for managed cells
-heap.writeBarrierSlice(obj, &.{ ready }); // batched barrier for bulk copies
+heap.writeBarrierSliceManaged(obj, &.{ ready }); // O(1) short-circuiting batch barrier
 heap.addExternalBytes(1024 * 1024);       // track native-backed buffers (e.g. ArrayBuffer)
 
 heap.maybeCollect();                   // call at safepoints; collects past a threshold
@@ -278,8 +290,9 @@ const compacted = heap.collectAndCompact(); // opt-in binding: collect + relocat
 const stats = heap.accounting();       // race-safe generation, lifetime & compaction telemetry
 const overhead = heap.memoryOverhead(); // collector header + index + scratch byte breakdown
 const by_kind = heap.statsByKind();    // quiescent per-Kind cell/byte breakdown
-const path = try heap.findRetainingPath(allocator, ready); // shortest root-to-cell BFS path
+const path = try heap.findRetainingPathDetailed(allocator, ready); // labeled strong+ephemeron BFS path
 try heap.verifyHeap();                 // debug/diagnostic invariant audit
+std.debug.assert(heap.verifyGenerationalEdges() == null); // catch missing write barriers
 ```
 
 ## Development

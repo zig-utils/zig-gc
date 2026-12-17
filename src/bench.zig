@@ -1,7 +1,8 @@
 //! Lightweight microbenchmarks for `zig-gc` (`zig build bench`).
 //! Measures allocation, batch creation, stop-the-world full mark-sweep,
-//! parallel STW marking, incremental sweep pause bounds, leaf-kind noscan
-//! fast path, `SlabPool` owned storage, nursery collection, and compaction.
+//! persistent-pool parallel STW marking, incremental sweep pause bounds,
+//! leaf-kind noscan fast path, `SlabPool` owned storage, moving nursery
+//! O(young + remembered) compaction, and full compaction.
 
 const std = @import("std");
 const gc = @import("gc");
@@ -19,6 +20,10 @@ const BenchRT = struct {
         return false;
     }
 
+    pub fn needsFinalize(_: Kind) bool {
+        return false;
+    }
+
     pub fn traceRoots(self: *BenchRT, v: anytype) void {
         for (self.roots.items) |r| v.markNonNull(r);
     }
@@ -33,12 +38,12 @@ const BenchRT = struct {
     }
 
     pub fn relocateRoots(self: *BenchRT, v: anytype) void {
-        for (self.roots.items) |*r| r.* = @ptrCast(@alignCast(v.resolve(r.*)));
+        for (self.roots.items) |*r| r.* = v.resolveTyped(Node, r.*);
     }
 
     pub fn relocateCell(_: *BenchRT, cell: *anyopaque, _: Kind, v: anytype) void {
         const n: *Node = @ptrCast(@alignCast(cell));
-        if (n.next) |next| n.next = @ptrCast(@alignCast(v.resolve(next)));
+        v.resolveSlot(Node, &n.next);
     }
 
     pub fn finalize(_: *BenchRT, _: *anyopaque, _: Kind) void {}
@@ -57,6 +62,10 @@ const LeafBenchRT = struct {
 
     pub fn isLeafKind(kind: Kind) bool {
         return kind == .leaf;
+    }
+
+    pub fn needsFinalize(_: Kind) bool {
+        return false;
     }
 
     pub fn hasWeakWork(_: *LeafBenchRT) bool {
@@ -90,11 +99,14 @@ const SlabBenchRT = struct {
     pub fn hasWeakWork(_: *SlabBenchRT) bool {
         return false;
     }
+    pub fn needsFinalize(_: Kind) bool {
+        return false;
+    }
     pub fn usesOwnedCellStorage(self: *SlabBenchRT, total: usize) bool {
         return self.pool.usesOwnedCellStorage(total);
     }
-    pub fn allCellsUseOwnedStorage(_: *SlabBenchRT) bool {
-        return true;
+    pub fn allCellsUseOwnedStorage(self: *SlabBenchRT) bool {
+        return self.pool.allCellsUseOwnedStorage();
     }
     pub fn ownsCellAllocation(self: *SlabBenchRT, allocation: *anyopaque) bool {
         return self.pool.ownsCellAllocation(allocation);
@@ -142,11 +154,11 @@ const SlabBenchRT = struct {
         return true;
     }
     pub fn relocateRoots(self: *SlabBenchRT, v: anytype) void {
-        for (self.roots.items) |*r| r.* = @ptrCast(@alignCast(v.resolve(r.*)));
+        for (self.roots.items) |*r| r.* = v.resolveTyped(Node, r.*);
     }
     pub fn relocateCell(_: *SlabBenchRT, cell: *anyopaque, _: Kind, v: anytype) void {
         const n: *Node = @ptrCast(@alignCast(cell));
-        if (n.next) |next| n.next = @ptrCast(@alignCast(v.resolve(next)));
+        v.resolveSlot(Node, &n.next);
     }
     pub fn finalize(_: *SlabBenchRT, _: *anyopaque, _: Kind) void {}
 };
@@ -188,8 +200,9 @@ pub fn main() !void {
     heap.collect();
     const t3 = gc.monotonicNowNs();
 
-    // 3. Full STW parallel mark-sweep (4 threads, 200k live)
+    // 3. Full STW parallel mark-sweep (4 threads, warm persistent pool, 200k live)
     heap.setMarkThreads(4);
+    heap.collect(); // warm up persistent pool once
     const t3a = gc.monotonicNowNs();
     heap.collect();
     const t3b = gc.monotonicNowNs();
@@ -215,7 +228,20 @@ pub fn main() !void {
     heap.collectYoung();
     const t8 = gc.monotonicNowNs();
 
-    // 6. Incremental sweep of 200k dead cells (256 cells/step)
+    // 6. Moving nursery O(young+remembered) compaction (1k survivors over 200k old live)
+    heap.setMovingNurseryEnabled(true);
+    const old_len = rt.roots.items.len;
+    for (0..1_000) |i| {
+        const survivor = try heap.createInit(N, .node, .{ .payload = i });
+        try rt.roots.append(allocator, survivor);
+    }
+    const tm0 = gc.monotonicNowNs();
+    const minor_moved = heap.collectYoungAndCompact();
+    const tm1 = gc.monotonicNowNs();
+    rt.roots.items.len = old_len;
+    heap.setMovingNurseryEnabled(false);
+
+    // 7. Incremental sweep of 200k dead cells (256 cells/step)
     rt.roots.clearRetainingCapacity();
     const t9 = gc.monotonicNowNs();
     heap.startMarking();
@@ -286,6 +312,7 @@ pub fn main() !void {
         \\  collectAndCompact ({d} moved):          {d:.2} ms
         \\  createBatch ({d} young):                {d:.2} ms
         \\  minor collectYoung (0% survive):        {d:.2} ms
+        \\  moving nursery ({d} moved / 200k old):  {d:.2} ms
         \\  incremental sweep ({d} dead, {d} steps): {d:.2} ms (max step {d:.3} ms)
         \\  isLeafKind 75%-leaf ({d} live):         {d:.2} ms
         \\  SlabPool createBatch ({d} young):       {d:.2} ms
@@ -303,6 +330,8 @@ pub fn main() !void {
         minor_count,
         ms(t6, t7),
         ms(t7, t8),
+        minor_moved.moved_cells,
+        ms(tm0, tm1),
         alloc_count,
         sweep_steps,
         ms(t9, t10),
