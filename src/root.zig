@@ -12,4 +12,5 @@ pub const StableCellId = @import("heap.zig").StableCellId;
 
 test {
     _ = @import("heap.zig");
+    _ = @import("heap_test.zig");
 }
