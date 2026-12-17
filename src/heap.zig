@@ -196,6 +196,9 @@ pub fn Heap(comptime Binding: type) type {
         /// was observed referring to a young cell. Sweep consumes it to decide
         /// which promoted cells and old remembered owners must keep a card.
         pub const header_young_edge: u8 = 1 << 5;
+        /// Transient per-cycle dedup bit for `weak_containers` so a cell
+        /// traced twice (e.g. via `deferToFinish`) is queued only once.
+        const header_weak_queued: u8 = 1 << 6;
         pub const Header = struct {
             magic: u64,
             stable_id: StableCellId,
@@ -385,6 +388,7 @@ pub fn Heap(comptime Binding: type) type {
         weak_containers: std.ArrayListUnmanaged(*Header) = .empty,
         last_weak_slots_peak: usize = 0,
         last_weak_atomic_slots_peak: usize = 0,
+        last_weak_containers_peak: usize = 0,
         marked_count: usize = 0,
         collections: usize = 0,
         full_collections: usize = 0,
@@ -773,18 +777,28 @@ pub fn Heap(comptime Binding: type) type {
                 /// owner, so a young weak target keeps the owner carded.
                 fn noteWeakReferent(v: *V, target: *anyopaque) void {
                     if (!v.isMinor()) return;
+                    const addr = @intFromPtr(target);
+                    if (addr < header_stride or (addr & 15) != 0) return;
                     // Weak registration can run inside the sweep's ephemeron drain,
-                    // which holds `alloc_lock`; use only the lock-free ownership
-                    // proof and treat an unproven target as young.
+                    // which holds `alloc_lock`; use only lock-free header checks.
                     const candidate = Self.headerOf(target);
-                    if (v.heap.bindingOwnsCellAllocation(@ptrCast(candidate)) and candidate.magic == header_magic) {
-                        if (headerFlagLoad(candidate, header_young, .monotonic) and
+                    if (comptime @hasDecl(Binding, "ownsCellAllocation")) {
+                        if (v.heap.bindingOwnsCellAllocation(@ptrCast(candidate)) and candidate.magic == header_magic) {
+                            if (headerFlagLoad(candidate, header_young, .monotonic) and
+                                candidate.age +| 1 < v.heap.tenuring_age)
+                            {
+                                v.young_edge = true;
+                            }
+                        } else if (v.heap.tenuring_age > 1) {
+                            v.young_edge = true;
+                        }
+                    } else {
+                        if (candidate.magic == header_magic and
+                            headerFlagLoad(candidate, header_young, .monotonic) and
                             candidate.age +| 1 < v.heap.tenuring_age)
                         {
                             v.young_edge = true;
                         }
-                    } else if (v.heap.tenuring_age > 1) {
-                        v.young_edge = true;
                     }
                 }
 
@@ -1925,18 +1939,21 @@ pub fn Heap(comptime Binding: type) type {
                     self.young_cells += out.len;
                     self.young_bytes += total * out.len;
                 }
+                const raw: []*anyopaque = @as([*]*anyopaque, @ptrCast(out.ptr))[0..out.len];
+                if (owned_enumeration) {
+                    // For `ownedCellIterator` bindings, the bitmap IS the
+                    // authoritative cell list; publish before releasing
+                    // `alloc_lock` so a concurrent collector never sees
+                    // `live_cells`/`young_all` ahead of the bitmap.
+                    self.bindingPublishCellAllocationBatch(raw, total, header_stride);
+                    if (self.syncAllocMetadata()) self.unlockAlloc();
+                    return out.len;
+                }
                 if (self.syncAllocMetadata()) self.unlockAlloc();
 
-                // Every header is complete and linked before the binding
-                // publishes its ownership bitmap. Do that second publication
-                // after releasing alloc_lock: bindings commonly serialize
-                // their bitmap by size class, and nesting that lock inside the
-                // global heap-publication lock turns unrelated mutators into
-                // one long convoy. The payloads remain private to the caller
-                // until createBatch returns, while an exact lookup during this
-                // short interval can still use the all-list fallback under
-                // alloc_lock.
-                const raw: []*anyopaque = @as([*]*anyopaque, @ptrCast(out.ptr))[0..out.len];
+                // Every header is complete and linked into `all` before the
+                // binding publishes its ownership bitmap. Release `alloc_lock`
+                // first so per-size-class bitmap locks don't convoy behind it.
                 self.bindingPublishCellAllocationBatch(raw, total, header_stride);
                 return out.len;
             } else {
@@ -2157,14 +2174,6 @@ pub fn Heap(comptime Binding: type) type {
             return true;
         }
 
-        fn appendMarkHeader(self: *Self, h: *Header) bool {
-            self.mark_stack.append(self.aux, h) catch {
-                self.noteMarkWorkFailure();
-                return false;
-            };
-            return true;
-        }
-
         inline fn beginMarkAttempt(self: *Self) void {
             self.mark_work_failed.store(false, .release);
         }
@@ -2237,9 +2246,36 @@ pub fn Heap(comptime Binding: type) type {
         inline fn noteWeakContainer(self: *Self, h: *Header) void {
             if (comptime @hasDecl(Binding, "isWeakContainer")) {
                 if (Binding.isWeakContainer(h.kind)) {
+                    const claimed = if (self.parallel or self.concurrent.load(.acquire))
+                        headerFlagSetIfClear(h, header_weak_queued, .acq_rel)
+                    else blk: {
+                        if ((h.flags & header_weak_queued) != 0) break :blk false;
+                        headerFlagSetPlain(h, header_weak_queued);
+                        break :blk true;
+                    };
+                    if (!claimed) return;
+                    if (self.weak_containers.items.len < self.weak_containers.capacity) {
+                        self.weak_containers.appendAssumeCapacity(h);
+                        return;
+                    }
                     self.weak_containers.append(self.aux, h) catch self.noteMarkWorkFailure();
                 }
             }
+        }
+
+        fn clearWeakQueuedFlags(self: *Self) void {
+            if (comptime @hasDecl(Binding, "isWeakContainer")) {
+                for (self.weak_containers.items) |h| {
+                    if (h.magic == header_magic) {
+                        if (self.parallel)
+                            headerFlagStore(h, header_weak_queued, false, .release)
+                        else
+                            headerFlagClearPlain(h, header_weak_queued);
+                    }
+                }
+                self.last_weak_containers_peak = @max(self.last_weak_containers_peak, self.weak_containers.items.len);
+            }
+            self.weak_containers.clearRetainingCapacity();
         }
 
         inline fn bindingHasWeakWork(self: *Self) bool {
@@ -2250,6 +2286,12 @@ pub fn Heap(comptime Binding: type) type {
             if (!self.bindingHasWeakWork()) return;
             const weak_bound = @max(self.live_cells, self.last_weak_slots_peak);
             const atomic_bound = @max(self.live_cells, self.last_weak_atomic_slots_peak);
+            if (comptime @hasDecl(Binding, "isWeakContainer")) {
+                if (self.last_weak_containers_peak != 0) {
+                    self.weak_containers.ensureTotalCapacity(self.aux, self.last_weak_containers_peak) catch
+                        self.noteMarkWorkFailure();
+                }
+            }
             self.lockWeak();
             defer self.unlockWeak();
             self.weak_slots.ensureTotalCapacity(self.aux, weak_bound) catch self.noteMarkWorkFailure();
@@ -2565,8 +2607,10 @@ pub fn Heap(comptime Binding: type) type {
                 while (verify_cells.next()) |header|
                     Binding.verifyRelocationCell(self.ctx, payloadOf(header), header.kind, &visitor);
             }
+            self.lockWeak();
             self.weak_slots.clearRetainingCapacity();
             self.weak_atomic_slots.clearRetainingCapacity();
+            self.unlockWeak();
             self.addr_index_built = false;
             return .{
                 .status = .compacted,
@@ -2625,7 +2669,7 @@ pub fn Heap(comptime Binding: type) type {
             {
                 if (self.parallel) self.lockAlloc();
                 defer if (self.parallel) self.unlockAlloc();
-                if (self.young_bytes + self.publicationTotals().young_bytes == 0)
+                if (self.young_bytes +| self.publicationTotals().young_bytes == 0)
                     return .{ .status = .no_candidates };
             }
             self.moving_minor_cycle = moving;
@@ -3144,7 +3188,7 @@ pub fn Heap(comptime Binding: type) type {
             if (self.parallel) self.lockAlloc();
             defer if (self.parallel) self.unlockAlloc();
             const pending = self.publicationTotals();
-            return self.young_bytes + pending.young_bytes >= self.nursery_threshold_bytes;
+            return self.young_bytes +| pending.young_bytes >= self.nursery_threshold_bytes;
         }
 
         /// Abandon any mark attempt without weak clearing or sweep. Partial mark
@@ -3162,7 +3206,7 @@ pub fn Heap(comptime Binding: type) type {
             self.aborted_collections += 1;
             self.unlockAlloc();
             self.mark_stack.clearRetainingCapacity();
-            self.weak_containers.clearRetainingCapacity();
+            self.clearWeakQueuedFlags();
             self.lockWeak();
             self.weak_slots.clearRetainingCapacity();
             self.weak_atomic_slots.clearRetainingCapacity();
@@ -3253,6 +3297,7 @@ pub fn Heap(comptime Binding: type) type {
                             self.noteWeakContainer(h);
                             if (minor) traceMinorCell(v, h) else Binding.trace(payloadOf(h), h.kind, v);
                         }
+                        if (self.deferred_trace.items.len != 0) self.noteMarkWorkFailure();
                         if (self.marked_count == before) break;
                     }
                 }
@@ -3313,6 +3358,7 @@ pub fn Heap(comptime Binding: type) type {
             }
 
             if (self.markWorkPublicationFailed()) return false;
+            self.clearWeakQueuedFlags();
             // Full marking does not consume the generational frontier. Drop its
             // pre-mark snapshot only after closure is proven and immediately
             // before freeing anything: an aborted attempt preserves every old
@@ -3534,10 +3580,11 @@ pub fn Heap(comptime Binding: type) type {
             defer self.unlockRemember();
             var retained: usize = 0;
             for (self.remembered_targets.items) |h| {
-                const live_young = h.magic == header_magic and
+                const stays_young = h.magic == header_magic and
                     headerFlagLoad(h, header_young, .monotonic) and
-                    headerFlagLoad(h, header_marked, .monotonic);
-                if (live_young) {
+                    headerFlagLoad(h, header_marked, .monotonic) and
+                    h.age +| 1 < self.tenuring_age;
+                if (stays_young) {
                     self.remembered_targets.items[retained] = h;
                     retained += 1;
                 } else if (h.magic == header_magic) {
@@ -3548,9 +3595,7 @@ pub fn Heap(comptime Binding: type) type {
         }
 
         fn retainedScratchEntryLimit(self: *Self) usize {
-            const max = std.math.maxInt(usize);
-            const live_bound = if (self.live_cells > max / 2) max else self.live_cells * 2;
-            return @max(min_retained_scratch_entries, live_bound);
+            return @max(min_retained_scratch_entries, doubledBytes(self.live_cells));
         }
 
         fn trimEmptyScratchList(self: *Self, comptime T: type, list: *std.ArrayListUnmanaged(T)) void {
