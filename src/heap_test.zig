@@ -24,6 +24,8 @@ const StableCellId = gc.StableCellId;
 const stable_cell_id_block_size = sync.stable_cell_id_block_size;
 const allocateStableCellId = sync.allocateStableCellId;
 
+const test_wild_addr: usize = if (@sizeOf(usize) >= 8) 0x1000_0000_0000 else 0x1000_0000;
+
 // ---------------------------------------------------------------------------
 // Tests — a toy runtime binding exercising cycles, garbage, weak edges, and
 // finalizers, asserting *exact* reclamation (the collector is precise).
@@ -1736,7 +1738,7 @@ test "write barriers tolerate non-heap pointer values" {
 
     var stack_value: usize = 0;
     const stack_ptr: *anyopaque = @ptrCast(&stack_value);
-    const wild: *anyopaque = @ptrFromInt(@as(usize, 0x1000_0000_0000));
+    const wild: *anyopaque = @ptrFromInt(test_wild_addr);
 
     // Nursery compatibility paths: maybe-managed child/owner pointers must be
     // rejected by heap membership, not by peeking at their candidate headers.
@@ -1801,7 +1803,7 @@ test "visitor isManaged tolerates non-heap pointer values" {
     var stack_value: usize = 0;
     try std.testing.expect(!visitor.isManaged(@ptrCast(&stack_value)));
 
-    const wild: *anyopaque = @ptrFromInt(@as(usize, 0x1000_0000_0000));
+    const wild: *anyopaque = @ptrFromInt(test_wild_addr);
     try std.testing.expect(!visitor.isManaged(wild));
 }
 
@@ -4091,7 +4093,7 @@ test "SlabPool implements the full owned-storage contract across minor, full, an
     // Wild pointer safety + conservative interior classification.
     var visitor = Heap(SlabRT).Visitor{ .heap = &heap };
     try std.testing.expect(visitor.isManaged(root_node));
-    try std.testing.expect(!visitor.isManaged(@ptrFromInt(@as(usize, 0x1000_0000_0000))));
+    try std.testing.expect(!visitor.isManaged(@ptrFromInt(test_wild_addr)));
     const interior_words = [_]usize{ @intFromPtr(interior_kept) + @offsetOf(SlabRT.Node, "id"), 0xdeadbeef };
     rt.conservative_words = &interior_words;
 

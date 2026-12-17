@@ -17,13 +17,43 @@ pub const StableCellId = enum(u64) {
     }
 };
 
+/// Portable atomic `u64` counter: uses lock-free 64-bit atomics on 64-bit
+/// targets and a brief spinlock fallback on 32-bit targets (such as baseline
+/// x86) that lack 64-bit atomic instructions.
+pub const AtomicU64 = if (@sizeOf(usize) >= 8) struct {
+    raw: std.atomic.Value(u64),
+
+    pub fn init(val: u64) @This() {
+        return .{ .raw = .init(val) };
+    }
+
+    pub inline fn fetchAdd(self: *@This(), delta: u64, comptime order: std.builtin.AtomicOrder) u64 {
+        return self.raw.fetchAdd(delta, order);
+    }
+} else struct {
+    lock: std.atomic.Value(u32) = .init(0),
+    val: u64,
+
+    pub fn init(val: u64) @This() {
+        return .{ .val = val };
+    }
+
+    pub fn fetchAdd(self: *@This(), delta: u64, comptime _: std.builtin.AtomicOrder) u64 {
+        spinLockAcquire(&self.lock);
+        defer spinLockRelease(&self.lock);
+        const prev = self.val;
+        self.val +%= delta;
+        return prev;
+    }
+};
+
 /// Process-unique stamps for minor trace attempts. Bindings compare them with
 /// marks they leave on shared non-cell containers, which may be reachable from
 /// several heaps, so a stamp must never repeat across heaps or attempts.
-pub var next_minor_trace_epoch: std.atomic.Value(u64) = .init(1);
+pub var next_minor_trace_epoch: AtomicU64 = .init(1);
 
 pub const stable_cell_id_block_size: u64 = 4096;
-var next_stable_cell_id: std.atomic.Value(u64) = .init(1);
+var next_stable_cell_id: AtomicU64 = .init(1);
 threadlocal var stable_cell_id_next: u64 = 0;
 threadlocal var stable_cell_id_end: u64 = 0;
 

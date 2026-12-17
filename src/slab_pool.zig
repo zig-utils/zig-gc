@@ -26,8 +26,13 @@ pub const SlabPool = struct {
         192, 256, 320, 384, 512, 768, 1024,
     };
     pub const max_slab_bytes: usize = size_classes[size_classes.len - 1];
+    const BitmapWord = usize;
+    const bitmap_bits: usize = @bitSizeOf(BitmapWord);
+    const bitmap_shift: std.math.Log2Int(usize) = std.math.log2_int(usize, bitmap_bits);
+    const bitmap_mask: usize = bitmap_bits - 1;
+    const BitShift = std.math.Log2Int(BitmapWord);
     const max_slots_per_chunk: usize = chunk_size / size_classes[0]; // 2048
-    const max_bitmap_words: usize = (max_slots_per_chunk + 63) / 64; // 32
+    const max_bitmap_words: usize = (max_slots_per_chunk + bitmap_bits - 1) / bitmap_bits;
 
     // Precomputed fixed-point reciprocals (`ceil(2^32 / slot_size)`) so
     // `offset / slot_size` for `offset < 65536` executes as a 2-cycle
@@ -79,8 +84,8 @@ pub const SlabPool = struct {
         word_count: u16,
         free_hint: u16 = 0,
         allocated_count: u16 = 0,
-        alloc_bitmap: [max_bitmap_words]u64 = @splat(0),
-        live_bitmap: [max_bitmap_words]std.atomic.Value(u64) = @splat(.init(0)),
+        alloc_bitmap: [max_bitmap_words]BitmapWord = @splat(0),
+        live_bitmap: [max_bitmap_words]std.atomic.Value(BitmapWord) = @splat(.init(0)),
         next_partial: ?*Chunk = null,
         prev_partial: ?*Chunk = null,
         next_all: ?*Chunk = null,
@@ -90,11 +95,11 @@ pub const SlabPool = struct {
             return @ptrCast(self.data + index * self.slot_size);
         }
 
-        inline fn validMaskForWord(self: *const Chunk, word_index: usize) u64 {
-            const bit_base = word_index * 64;
+        inline fn validMaskForWord(self: *const Chunk, word_index: usize) BitmapWord {
+            const bit_base = word_index * bitmap_bits;
             const remaining = self.slot_count - bit_base;
-            if (remaining >= 64) return std.math.maxInt(u64);
-            return (@as(u64, 1) << @intCast(remaining)) - 1;
+            if (remaining >= bitmap_bits) return std.math.maxInt(BitmapWord);
+            return (@as(BitmapWord, 1) << @intCast(remaining)) - 1;
         }
 
         fn reserveSlot(self: *Chunk) ?*anyopaque {
@@ -105,11 +110,11 @@ pub const SlabPool = struct {
                 const valid = self.validMaskForWord(w);
                 const free_bits = (~self.alloc_bitmap[w]) & valid;
                 if (free_bits != 0) {
-                    const bit: u6 = @intCast(@ctz(free_bits));
-                    self.alloc_bitmap[w] |= (@as(u64, 1) << bit);
+                    const bit: BitShift = @intCast(@ctz(free_bits));
+                    self.alloc_bitmap[w] |= (@as(BitmapWord, 1) << bit);
                     self.allocated_count += 1;
                     self.free_hint = @intCast(w);
-                    return self.slotAddress(w * 64 + bit);
+                    return self.slotAddress(w * bitmap_bits + bit);
                 }
                 w += 1;
                 if (w == self.word_count) w = 0;
@@ -126,11 +131,11 @@ pub const SlabPool = struct {
                 const valid = self.validMaskForWord(w);
                 var free_bits = (~self.alloc_bitmap[w]) & valid;
                 while (free_bits != 0 and filled < out.len) {
-                    const bit: u6 = @intCast(@ctz(free_bits));
-                    const mask = @as(u64, 1) << bit;
+                    const bit: BitShift = @intCast(@ctz(free_bits));
+                    const mask = @as(BitmapWord, 1) << bit;
                     self.alloc_bitmap[w] |= mask;
                     free_bits &= ~mask;
-                    out[filled] = self.slotAddress(w * 64 + bit);
+                    out[filled] = self.slotAddress(w * bitmap_bits + bit);
                     filled += 1;
                 }
                 if (filled == out.len) {
@@ -158,15 +163,15 @@ pub const SlabPool = struct {
         }
 
         inline fn isLive(self: *const Chunk, index: usize) bool {
-            const w = index >> 6;
-            const bit: u6 = @intCast(index & 63);
-            return (self.live_bitmap[w].load(.acquire) & (@as(u64, 1) << bit)) != 0;
+            const w = index >> bitmap_shift;
+            const bit: BitShift = @intCast(index & bitmap_mask);
+            return (self.live_bitmap[w].load(.acquire) & (@as(BitmapWord, 1) << bit)) != 0;
         }
 
         inline fn setLive(self: *Chunk, index: usize, live: bool) void {
-            const w = index >> 6;
-            const bit: u6 = @intCast(index & 63);
-            const mask = @as(u64, 1) << bit;
+            const w = index >> bitmap_shift;
+            const bit: BitShift = @intCast(index & bitmap_mask);
+            const mask = @as(BitmapWord, 1) << bit;
             if (live)
                 _ = self.live_bitmap[w].fetchOr(mask, .release)
             else
@@ -174,9 +179,9 @@ pub const SlabPool = struct {
         }
 
         inline fn releaseSlot(self: *Chunk, index: usize) void {
-            const w = index >> 6;
-            const bit: u6 = @intCast(index & 63);
-            const mask = @as(u64, 1) << bit;
+            const w = index >> bitmap_shift;
+            const bit: BitShift = @intCast(index & bitmap_mask);
+            const mask = @as(BitmapWord, 1) << bit;
             std.debug.assert((self.alloc_bitmap[w] & mask) != 0);
             self.alloc_bitmap[w] &= ~mask;
             _ = self.live_bitmap[w].fetchAnd(~mask, .release);
@@ -188,16 +193,16 @@ pub const SlabPool = struct {
     pub const Iterator = struct {
         chunk: ?*Chunk,
         word_index: usize = 0,
-        pending_bits: u64 = 0,
+        pending_bits: BitmapWord = 0,
         large_it: std.AutoHashMapUnmanaged(usize, LargeEntry).Iterator,
 
         pub fn next(self: *Iterator) ?*anyopaque {
             while (true) {
                 if (self.pending_bits != 0) {
-                    const bit: u6 = @intCast(@ctz(self.pending_bits));
+                    const bit: BitShift = @intCast(@ctz(self.pending_bits));
                     self.pending_bits &= self.pending_bits - 1;
                     const c = self.chunk.?;
-                    return c.slotAddress((self.word_index - 1) * 64 + bit);
+                    return c.slotAddress((self.word_index - 1) * bitmap_bits + bit);
                 }
                 if (self.chunk) |c| {
                     if (self.word_index < c.word_count) {
@@ -345,7 +350,7 @@ pub const SlabPool = struct {
         };
         const slot_size: u16 = @intCast(size_classes[class_index]);
         const slot_count: u16 = @intCast(chunk_size / size_classes[class_index]);
-        const word_count: u16 = @intCast((slot_count + 63) / 64);
+        const word_count: u16 = @intCast((slot_count + bitmap_bits - 1) / bitmap_bits);
         chunk.* = .{
             .data = raw.ptr,
             .class_index = @intCast(class_index),
