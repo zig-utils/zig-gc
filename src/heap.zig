@@ -2053,11 +2053,15 @@ pub fn Heap(comptime Binding: type) type {
             std.debug.assert(!self.marking.load(.acquire));
             std.debug.assert(!self.concurrent.load(.acquire));
             if (!self.nursery_enabled) return .{ .status = .unsupported };
-            if (self.young_bytes + self.publicationTotals().young_bytes == 0)
-                return .{ .status = .no_candidates };
             if (self.nursery_force_full.load(.acquire)) {
                 self.collect();
                 return .{ .status = if (self.markWorkPublicationFailed()) .out_of_memory else .unsupported };
+            }
+            {
+                if (self.parallel) self.lockAlloc();
+                defer if (self.parallel) self.unlockAlloc();
+                if (self.young_bytes + self.publicationTotals().young_bytes == 0)
+                    return .{ .status = .no_candidates };
             }
             self.moving_minor_cycle = moving;
             defer self.moving_minor_cycle = false;
@@ -2133,13 +2137,14 @@ pub fn Heap(comptime Binding: type) type {
                     }
                 }
             }
-            self.lockRemember();
+            // Minor collection is stop-the-world; iterate remembered sets
+            // without holding the non-reentrant `remember_lock` across
+            // `Binding.trace` callbacks.
             for (self.remembered_owners.items) |h| {
                 if (h.magic == header_magic and !headerFlagLoad(h, header_young, .monotonic))
                     traceMinorCell(&v, h);
             }
             for (self.remembered_targets.items) |h| v.mark(payloadOf(h));
-            self.unlockRemember();
             while (self.mark_stack.pop()) |h| traceMinorCell(&v, h);
             if (self.markWorkPublicationFailed()) {
                 self.abortMarkAttempt();
@@ -2840,7 +2845,8 @@ pub fn Heap(comptime Binding: type) type {
                 self.last_full_collection_bytes = self.bytes_live;
                 self.threshold_bytes = @max(64 * 1024, self.bytes_live * 2);
             }
-            if (!minor) self.clearRemembered();
+            if (!minor and (self.remembered_owners.items.len != 0 or self.remembered_targets.items.len != 0))
+                self.clearRemembered();
             self.young_marks_clear = true;
             self.nursery_force_full.store(false, .release);
             self.trimCollectorScratch();
