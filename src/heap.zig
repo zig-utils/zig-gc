@@ -143,10 +143,15 @@ pub fn Heap(comptime Binding: type) type {
             YoungCellCountMismatch,
             YoungBytesMismatch,
             YoungAfterOldInList,
+            InvalidCellAge,
+            StaleTransientFlag,
+            UnexpectedYoungMark,
             MissingFromPayloadIndex,
+            PayloadIndexCountMismatch,
             InvalidRememberedOwner,
             InvalidRememberedTarget,
             RememberedFlagMismatch,
+            RememberedCountMismatch,
         };
         pub const RelocationRecordType = RelocationRecord(Kind);
         pub const RelocationVisitorType = RelocationVisitor(Kind);
@@ -1155,7 +1160,12 @@ pub fn Heap(comptime Binding: type) type {
             var seen_bytes: usize = 0;
             var seen_young_cells: usize = 0;
             var seen_young_bytes: usize = 0;
+            var seen_indexed_cells: usize = 0;
+            var seen_remembered_owners: usize = 0;
+            var seen_remembered_targets: usize = 0;
             var seen_old = false;
+            var prev_young_age: u8 = 0;
+            const transient_mask = header_minor_survivor | header_young_edge | header_weak_queued;
             var it = self.cellIterator();
             while (it.next()) |h| {
                 if (h.magic != header_magic) return error.BadMagic;
@@ -1163,17 +1173,28 @@ pub fn Heap(comptime Binding: type) type {
                 const total = header_stride + headerPayloadSize(h);
                 seen_cells += 1;
                 seen_bytes += total;
-                const young = headerFlagLoad(h, header_young, .acquire);
+                const flags = @atomicLoad(u8, &h.flags, .acquire);
+                if ((flags & transient_mask) != 0) return error.StaleTransientFlag;
+                const young = (flags & header_young) != 0;
                 if (young) {
                     if (!owned_enumeration and seen_old) return error.YoungAfterOldInList;
+                    if (h.age >= tenured_age) return error.InvalidCellAge;
+                    if (!owned_enumeration and h.age < prev_young_age) return error.InvalidCellAge;
+                    prev_young_age = h.age;
+                    if (self.young_marks_clear and (flags & header_marked) != 0)
+                        return error.UnexpectedYoungMark;
                     seen_young_cells += 1;
                     seen_young_bytes += total;
                 } else {
+                    if (h.age != tenured_age) return error.InvalidCellAge;
                     seen_old = true;
                 }
+                if ((flags & header_remembered_owner) != 0) seen_remembered_owners += 1;
+                if ((flags & header_remembered_target) != 0) seen_remembered_targets += 1;
                 if (self.payload_index_enabled and self.payload_index_complete and
                     !self.bindingUsesOwnedCellStorage(total))
                 {
+                    seen_indexed_cells += 1;
                     if (!self.payload_index.contains(payloadKey(payloadOf(h))))
                         return error.MissingFromPayloadIndex;
                 }
@@ -1182,6 +1203,11 @@ pub fn Heap(comptime Binding: type) type {
             if (seen_bytes != self.bytes_live) return error.LiveBytesMismatch;
             if (seen_young_cells != self.young_cells) return error.YoungCellCountMismatch;
             if (seen_young_bytes != self.young_bytes) return error.YoungBytesMismatch;
+            if (self.payload_index_enabled and self.payload_index_complete and
+                self.payload_index.count() != seen_indexed_cells)
+            {
+                return error.PayloadIndexCountMismatch;
+            }
 
             if (owned_enumeration) {
                 var young_walk_cells: usize = 0;
@@ -1199,16 +1225,22 @@ pub fn Heap(comptime Binding: type) type {
 
             self.lockRemember();
             defer self.unlockRemember();
+            var live_owner_entries: usize = 0;
             for (self.remembered_owners.items) |h| {
                 if (h.magic != header_magic) return error.InvalidRememberedOwner;
                 if (!headerFlagLoad(h, header_remembered_owner, .acquire))
                     return error.RememberedFlagMismatch;
+                live_owner_entries += 1;
             }
+            if (live_owner_entries != seen_remembered_owners) return error.RememberedCountMismatch;
+            var live_target_entries: usize = 0;
             for (self.remembered_targets.items) |h| {
                 if (h.magic != header_magic) return error.InvalidRememberedTarget;
                 if (!headerFlagLoad(h, header_remembered_target, .acquire))
                     return error.RememberedFlagMismatch;
+                live_target_entries += 1;
             }
+            if (live_target_entries != seen_remembered_targets) return error.RememberedCountMismatch;
         }
 
         pub fn accounting(self: *Self) Accounting {
