@@ -170,7 +170,7 @@ pub fn RelocationVisitor(comptime Kind: type) type {
     };
 }
 
-const use_pthread_weak_lock = switch (builtin.os.tag) {
+const use_pthread_weak_lock = builtin.link_libc and switch (builtin.os.tag) {
     .linux,
     .macos,
     .ios,
@@ -357,9 +357,8 @@ pub fn Heap(comptime Binding: type) type {
         };
 
         const PublicationShard = struct {
-            owner: std.atomic.Value(usize) = .init(0),
-            active: std.atomic.Value(bool) = .init(false),
-            live_cells: usize = 0,
+            active: std.atomic.Value(usize) = .init(0),
+            live_cells: std.atomic.Value(usize) = .init(0),
             live_bytes: std.atomic.Value(usize) = .init(0),
         };
 
@@ -367,8 +366,7 @@ pub fn Heap(comptime Binding: type) type {
         // binding's owned bitmap remains the authoritative cell walk; shards
         // carry only aggregate deltas since the last collector fold.
         const CacheAlignedPublicationShard = struct {
-            shard: PublicationShard = .{},
-            padding: [64 - @sizeOf(PublicationShard)]u8 = @splat(0),
+            shard: PublicationShard align(std.atomic.cache_line) = .{},
         };
 
         const PublicationTotals = struct {
@@ -822,19 +820,23 @@ pub fn Heap(comptime Binding: type) type {
         /// pending nursery tenures that entire young prefix without collecting:
         /// later old allocations can therefore never split the prefix before a
         /// re-enable.
+        inline fn isNurseryEnabled(self: *const Self) bool {
+            return @atomicLoad(bool, &self.nursery_enabled, .acquire);
+        }
+
         pub fn setNurseryEnabled(self: *Self, enabled: bool) void {
             std.debug.assert(!self.marking.load(.acquire));
             if (self.parallel) self.lockAlloc();
             defer if (self.parallel) self.unlockAlloc();
             const reopen_shards = self.closeAndFoldPublicationShards();
             defer if (reopen_shards) self.reopenShardedPublication();
-            if (!enabled and self.nursery_enabled and self.young_cells != 0)
+            if (!enabled and self.isNurseryEnabled() and self.young_cells != 0)
                 self.tenureYoungPrefix();
             if (!enabled) self.clearRemembered();
             // Cells published while the nursery was off were born old and never
             // considered for the unbarriered-kind remembered set.
             self.old_on_minor_scan_pending = true;
-            self.nursery_enabled = enabled;
+            @atomicStore(bool, &self.nursery_enabled, enabled, .release);
         }
 
         /// Move every live young survivor after weak processing and sweep.
@@ -988,9 +990,7 @@ pub fn Heap(comptime Binding: type) type {
         }
 
         fn doubledBytes(bytes: usize) usize {
-            const max = std.math.maxInt(usize);
-            if (bytes > max / 2) return max;
-            return bytes * 2;
+            return bytes *| 2;
         }
 
         fn nextNurseryThreshold(self: *Self, young_bytes: usize, survivor_bytes: usize) usize {
@@ -1080,56 +1080,52 @@ pub fn Heap(comptime Binding: type) type {
             return CellIterator.init(self);
         }
 
-        fn currentPublicationShard(self: *Self) ?*PublicationShard {
-            const thread_id: usize = @intCast(std.Thread.getCurrentId());
-            const owner = thread_id +% 1;
-            const token = if (owner == 0) std.math.maxInt(usize) else owner;
-            var empty: ?*PublicationShard = null;
-            for (&self.publication_shards) |*entry| {
-                const shard = &entry.shard;
-                const existing = shard.owner.load(.acquire);
-                if (existing == token) return shard;
-                if (existing == 0 and empty == null) empty = shard;
-            }
-            const shard = empty orelse return null;
-            if (shard.owner.cmpxchgStrong(0, token, .acq_rel, .acquire)) |existing| {
-                if (existing == token) return shard;
-                // Another first-use registration won this slot. Retry the
-                // bounded table so each OS thread keeps one stable shard.
-                return self.currentPublicationShard();
-            }
-            return shard;
+        fn currentPublicationShard(self: *Self) *PublicationShard {
+            // Mix the current OS thread ID into a fixed-size shard table in O(1)
+            // without owning slots permanently, so arbitrary numbers of
+            // short-lived threads can publish concurrently without exhaustion.
+            const tid: u64 = @intCast(std.Thread.getCurrentId());
+            const mixed = tid *% 0x9e37_79b9_7f4a_7c15;
+            const shift: u6 = comptime @intCast(64 - @as(usize, std.math.log2_int(usize, publication_shard_count)));
+            const index: usize = @intCast(mixed >> shift);
+            return &self.publication_shards[index].shard;
         }
 
         fn beginShardedPublication(self: *Self, nursery_snapshot: bool) ?*PublicationShard {
-            if (!self.bindingEnumeratesOwnedCells()) return null;
-            if (!self.sharded_publication_gate.load(.seq_cst)) return null;
-            const shard = self.currentPublicationShard() orelse return null;
-            shard.active.store(true, .seq_cst);
-            if (!self.sharded_publication_gate.load(.seq_cst) or
-                self.marking.load(.acquire) or self.nursery_enabled != nursery_snapshot)
-            {
-                shard.active.store(false, .seq_cst);
+            if (comptime publication_shard_count == 0) {
                 return null;
+            } else {
+                if (!self.parallel or !self.bindingEnumeratesOwnedCells()) return null;
+                if (!self.sharded_publication_gate.load(.seq_cst)) return null;
+                const shard = self.currentPublicationShard();
+                _ = shard.active.fetchAdd(1, .seq_cst);
+                if (!self.sharded_publication_gate.load(.seq_cst) or
+                    self.marking.load(.acquire) or self.isNurseryEnabled() != nursery_snapshot)
+                {
+                    _ = shard.active.fetchSub(1, .seq_cst);
+                    return null;
+                }
+                return shard;
             }
-            return shard;
         }
 
         fn finishShardedPublication(self: *Self, shard: *PublicationShard, count: usize, bytes: usize) void {
-            shard.live_cells += count;
+            _ = shard.live_cells.fetchAdd(count, .monotonic);
             _ = shard.live_bytes.fetchAdd(bytes, .monotonic);
             if (builtin.is_test) _ = self.sharded_publications_for_testing.fetchAdd(1, .monotonic);
-            shard.active.store(false, .seq_cst);
+            _ = shard.active.fetchSub(1, .seq_cst);
         }
 
         fn publicationTotals(self: *Self) PublicationTotals {
-            if (!self.bindingEnumeratesOwnedCells()) return .{};
+            if (comptime publication_shard_count == 0) return .{};
+            if (!self.parallel or !self.bindingEnumeratesOwnedCells()) return .{};
             var totals = PublicationTotals{};
             for (&self.publication_shards) |*entry| {
                 const shard = &entry.shard;
+                totals.live_cells += shard.live_cells.load(.acquire);
                 totals.live_bytes += shard.live_bytes.load(.acquire);
             }
-            if (self.nursery_enabled) {
+            if (self.isNurseryEnabled()) {
                 totals.young_cells = totals.live_cells;
                 totals.young_bytes = totals.live_bytes;
             }
@@ -1141,17 +1137,23 @@ pub fn Heap(comptime Binding: type) type {
         /// active handshakes close the "collector saw idle while publisher saw
         /// open" race without any heap-wide publisher RMW.
         fn closeAndFoldPublicationShards(self: *Self) bool {
+            if (comptime publication_shard_count == 0) return false;
             if (!self.bindingEnumeratesOwnedCells()) return false;
             const was_open = self.sharded_publication_gate.swap(false, .seq_cst);
             for (&self.publication_shards) |*entry| {
                 const shard = &entry.shard;
-                while (shard.active.load(.seq_cst)) std.atomic.spinLoopHint();
-                const cells = shard.live_cells;
-                shard.live_cells = 0;
+                var spins: usize = 0;
+                while (shard.active.load(.seq_cst) != 0) : (spins += 1) {
+                    if ((spins & 0x3f) == 0x3f)
+                        std.Thread.yield() catch {}
+                    else
+                        std.atomic.spinLoopHint();
+                }
+                const cells = shard.live_cells.swap(0, .acq_rel);
                 const bytes = shard.live_bytes.swap(0, .acq_rel);
                 self.live_cells += cells;
                 self.bytes_live += bytes;
-                if (self.nursery_enabled) {
+                if (self.isNurseryEnabled()) {
                     self.young_cells += cells;
                     self.young_bytes += bytes;
                 }
@@ -1334,7 +1336,7 @@ pub fn Heap(comptime Binding: type) type {
         }
 
         inline fn allocateCellSlab(self: *Self, comptime T: type) ![]align(16) u8 {
-            const total = header_stride + @sizeOf(T);
+            const total = cellAllocationBytes(T);
             return self.backing.alignedAlloc(u8, .@"16", total) catch |err| blk: {
                 if (err == error.OutOfMemory and @hasDecl(Binding, "recoverAllocationFailure")) {
                     if (Binding.recoverAllocationFailure(self.ctx)) {
@@ -1365,9 +1367,10 @@ pub fn Heap(comptime Binding: type) type {
             h.next = if (owned_enumeration) null else self.all;
             h.size = @intCast(@sizeOf(T));
             h.kind = kind;
+            const nursery = self.isNurseryEnabled();
             @atomicStore(u8, &h.flags, (if (born_grey) header_marked else 0) |
-                (if (self.nursery_enabled) header_young else 0), .release);
-            h.age = if (self.nursery_enabled) 0 else tenured_age;
+                (if (nursery) header_young else 0), .release);
+            h.age = if (nursery) 0 else tenured_age;
             // An owned backing may reserve a slot before this private header is
             // initialized. Publish only after every field is complete so its
             // classifier's synchronization makes later header reads race-free.
@@ -1376,7 +1379,7 @@ pub fn Heap(comptime Binding: type) type {
             self.indexPayloadLocked(h);
             self.live_cells += 1;
             self.bytes_live += total;
-            if (self.nursery_enabled) {
+            if (nursery) {
                 self.young_cells += 1;
                 self.young_bytes += total;
             }
@@ -1407,7 +1410,10 @@ pub fn Heap(comptime Binding: type) type {
         /// pointer is uninitialized payload; the caller writes it before the
         /// next safepoint (so a collection never traces a half-built cell).
         pub fn create(self: *Self, comptime T: type, kind: Kind) !*T {
-            comptime std.debug.assert(@alignOf(T) <= 16);
+            comptime {
+                if (@alignOf(T) > 16)
+                    @compileError("zig-gc cell payload alignment exceeds 16 bytes");
+            }
             // The slab alloc happens before the lock: `backing` is thread-safe in
             // `parallel` mode, and `h` is private until linked into `all` below.
             const slab = try self.allocateCellSlab(T);
@@ -1436,7 +1442,10 @@ pub fn Heap(comptime Binding: type) type {
         /// ordering. Every returned payload is uninitialized and must be fully
         /// initialized before the caller's next safepoint, just like `create`.
         pub fn createBatch(self: *Self, comptime T: type, kind: Kind, out: []*T) !usize {
-            comptime std.debug.assert(@alignOf(T) <= 16);
+            comptime {
+                if (@alignOf(T) > 16)
+                    @compileError("zig-gc cell payload alignment exceeds 16 bytes");
+            }
             if (out.len == 0) return 0;
 
             var allocated: usize = 0;
@@ -1484,7 +1493,7 @@ pub fn Heap(comptime Binding: type) type {
             // chain adds work without relieving meaningful contention.
             const owned_fast_path = self.bindingAllCellsUseOwnedStorage() and out.len >= 64;
             const owned_enumeration = self.bindingEnumeratesOwnedCells();
-            const nursery_snapshot = self.nursery_enabled;
+            const nursery_snapshot = self.isNurseryEnabled();
             if (owned_fast_path) {
                 if (self.beginShardedPublication(nursery_snapshot)) |shard| {
                     for (out) |payload| {
@@ -1523,7 +1532,7 @@ pub fn Heap(comptime Binding: type) type {
             }
 
             if (self.syncAllocMetadata()) self.lockAlloc();
-            if (owned_fast_path and !self.marking.load(.acquire) and self.nursery_enabled == nursery_snapshot) {
+            if (owned_fast_path and !self.marking.load(.acquire) and self.isNurseryEnabled() == nursery_snapshot) {
                 if (!owned_enumeration) {
                     private_tail.?.next = self.all;
                     self.all = private_head;
@@ -1568,7 +1577,7 @@ pub fn Heap(comptime Binding: type) type {
         /// Collect if the heap has grown past the threshold. Call at safepoints
         /// (the engine's `(steps & 1023)` checkpoints) and after large allocs.
         pub fn maybeCollect(self: *Self) void {
-            if (self.nursery_enabled and self.shouldCollectYoung()) {
+            if (self.isNurseryEnabled() and self.shouldCollectYoung()) {
                 self.collectYoung();
             } else if (self.shouldCollect()) {
                 self.collect();
@@ -1604,7 +1613,7 @@ pub fn Heap(comptime Binding: type) type {
         pub fn writeBarrierFromManaged(self: *Self, owner: *anyopaque, cell: *anyopaque) void {
             const child = headerOf(cell);
             std.debug.assert(child.magic == header_magic);
-            if (self.nursery_enabled and headerFlagLoad(child, header_young, .acquire)) {
+            if (self.isNurseryEnabled() and headerFlagLoad(child, header_young, .acquire)) {
                 const parent = headerOf(owner);
                 std.debug.assert(parent.magic == header_magic);
                 if (!headerFlagLoad(parent, header_young, .acquire)) self.rememberOwner(parent);
@@ -1617,7 +1626,7 @@ pub fn Heap(comptime Binding: type) type {
         /// the weak target; it merely ensures minor GC revisits the container to
         /// apply normal weak/ephemeron semantics.
         pub fn writeBarrierWeak(self: *Self, owner: ?*anyopaque) void {
-            if (!self.nursery_enabled) return;
+            if (!self.isNurseryEnabled()) return;
             const p = owner orelse {
                 self.nursery_force_full.store(true, .release);
                 return;
@@ -1630,7 +1639,7 @@ pub fn Heap(comptime Binding: type) type {
         }
 
         fn rememberStrongStore(self: *Self, owner: ?*anyopaque, cell: ?*anyopaque) void {
-            if (!self.nursery_enabled) return;
+            if (!self.isNurseryEnabled()) return;
             const child_ptr = cell orelse return;
             const child = self.headerForPayload(child_ptr) orelse {
                 if (debug_build) {
@@ -2099,7 +2108,7 @@ pub fn Heap(comptime Binding: type) type {
         fn collectYoungInternal(self: *Self, moving: bool) CompactionResult {
             std.debug.assert(!self.marking.load(.acquire));
             std.debug.assert(!self.concurrent.load(.acquire));
-            if (!self.nursery_enabled) return .{ .status = .unsupported };
+            if (!self.isNurseryEnabled()) return .{ .status = .unsupported };
             if (self.nursery_force_full.load(.acquire)) {
                 self.collect();
                 return .{ .status = if (self.markWorkPublicationFailed()) .out_of_memory else .unsupported };
@@ -2588,15 +2597,20 @@ pub fn Heap(comptime Binding: type) type {
         pub fn shouldCollectOld(self: *Self) bool {
             if (self.parallel) self.lockAlloc();
             defer if (self.parallel) self.unlockAlloc();
+            if (self.isNurseryEnabled()) {
+                // Pending sharded bytes are all young, so they cancel out of
+                // `old = live - young`; skip scanning publication shards.
+                return self.bytes_live - self.young_bytes >= self.threshold_bytes;
+            }
             const pending = self.publicationTotals();
-            return (self.bytes_live + pending.live_bytes) - (self.young_bytes + pending.young_bytes) >= self.threshold_bytes;
+            return self.bytes_live + pending.live_bytes >= self.threshold_bytes;
         }
 
         /// Whether the nursery has reached its collection threshold, or a
         /// remembered-set allocation failure requires the next nursery request
         /// to fall back to a full collection.
         pub fn shouldCollectYoung(self: *Self) bool {
-            if (!self.nursery_enabled) return false;
+            if (!self.isNurseryEnabled()) return false;
             if (self.nursery_force_full.load(.acquire)) return true;
             if (self.parallel) self.lockAlloc();
             defer if (self.parallel) self.unlockAlloc();
@@ -2895,7 +2909,7 @@ pub fn Heap(comptime Binding: type) type {
             } else {
                 self.full_collections += 1;
                 self.last_full_collection_bytes = self.bytes_live;
-                self.threshold_bytes = @max(64 * 1024, self.bytes_live * 2);
+                self.threshold_bytes = @max(64 * 1024, doubledBytes(self.bytes_live));
             }
             if (!minor and (self.remembered_owners.items.len != 0 or self.remembered_targets.items.len != 0))
                 self.clearRemembered();
@@ -2997,17 +3011,40 @@ pub fn Heap(comptime Binding: type) type {
 
         fn deinitImpl(self: *Self, free_cell_storage: bool) void {
             _ = self.closeAndFoldPublicationShards();
+            const release_batch_capacity = 64;
+            var release_batch: [release_batch_capacity]*anyopaque = undefined;
+            var release_batch_len: usize = 0;
+            var release_batch_bytes: usize = 0;
             var cells = self.cellIterator();
             while (cells.next()) |h| {
-                self.bindingUnpublishCellAllocation(h, header_stride + headerPayloadSize(h));
+                const total = header_stride + headerPayloadSize(h);
+                self.bindingUnpublishCellAllocation(h, total);
                 Binding.finalize(self.ctx, payloadOf(h), h.kind);
+                h.magic = 0;
                 if (free_cell_storage) {
-                    const total = header_stride + headerPayloadSize(h);
-                    const base: [*]align(16) u8 = @ptrCast(@alignCast(h));
-                    self.backing.free(base[0..total]);
+                    if (@hasDecl(Binding, "freeCellStorageBatch")) {
+                        if (release_batch_len != 0 and release_batch_bytes != total) {
+                            Binding.freeCellStorageBatch(self.ctx, release_batch_bytes, release_batch[0..release_batch_len]);
+                            release_batch_len = 0;
+                        }
+                        release_batch_bytes = total;
+                        release_batch[release_batch_len] = h;
+                        release_batch_len += 1;
+                        if (release_batch_len == release_batch.len) {
+                            Binding.freeCellStorageBatch(self.ctx, release_batch_bytes, &release_batch);
+                            release_batch_len = 0;
+                        }
+                    } else {
+                        const base: [*]align(16) u8 = @ptrCast(@alignCast(h));
+                        self.backing.free(base[0..total]);
+                    }
                 }
             }
+            if (free_cell_storage and @hasDecl(Binding, "freeCellStorageBatch") and release_batch_len != 0)
+                Binding.freeCellStorageBatch(self.ctx, release_batch_bytes, release_batch[0..release_batch_len]);
             self.all = null;
+            self.addr_index_built = false;
+            self.young_marks_clear = true;
             self.payload_index.deinit(self.backing);
             self.payload_index = .empty;
             self.payload_index_complete = true;
