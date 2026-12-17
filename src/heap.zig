@@ -407,6 +407,11 @@ pub fn Heap(comptime Binding: type) type {
         /// lookup falls back to the all-list walk, preserving the same safety
         /// semantics for wild/stale pointers.
         payload_index: std.AutoHashMapUnmanaged(usize, *Header) = .empty,
+        /// True while every non-owned live cell is guaranteed present in
+        /// `payload_index`. Only a `put` OOM clears this flag, allowing
+        /// negative lookups in `headerForPayload` to return in O(1) without
+        /// walking the entire heap under `alloc_lock`.
+        payload_index_complete: bool = true,
         /// Large owned batches may publish through one stable per-thread shard
         /// without acquiring or modifying a heap-wide word. Collectors close
         /// this read-mostly gate and drain active publishers before folding the
@@ -1193,15 +1198,25 @@ pub fn Heap(comptime Binding: type) type {
         }
 
         fn headerForPayload(self: *Self, payload: *anyopaque) ?*Header {
+            const addr = @intFromPtr(payload);
+            // Every managed payload is 16-byte aligned and preceded by a full
+            // header. Rejecting low or unaligned addresses up front prevents
+            // underflow / `@alignCast` UB on wild or tagged pointers.
+            if (addr < header_stride or (addr & 15) != 0) return null;
             if (self.syncAllocMetadata()) self.lockAlloc();
             defer if (self.syncAllocMetadata()) self.unlockAlloc();
             const candidate = headerOf(payload);
             // An embedder with exact slab ownership metadata can validate the
             // candidate address before we dereference it. Header magic supplies
             // liveness; the hash/list path remains authoritative otherwise.
-            if (self.bindingOwnsCellAllocation(@ptrCast(candidate)) and candidate.magic == header_magic)
-                return candidate;
-            if (self.payload_index.get(payloadKey(payload))) |h| return h;
+            if (comptime @hasDecl(Binding, "ownsCellAllocation")) {
+                if (self.bindingOwnsCellAllocation(@ptrCast(candidate))) {
+                    return if (candidate.magic == header_magic) candidate else null;
+                }
+                if (self.bindingAllCellsUseOwnedStorage()) return null;
+            }
+            if (self.payload_index.get(addr)) |h| return h;
+            if (self.payload_index_complete) return null;
             return self.headerForPayloadSlowLocked(payload);
         }
 
@@ -1217,7 +1232,9 @@ pub fn Heap(comptime Binding: type) type {
 
         fn indexPayloadLocked(self: *Self, h: *Header) void {
             if (self.bindingUsesOwnedCellStorage(header_stride + headerPayloadSize(h))) return;
-            self.payload_index.put(self.backing, payloadKey(payloadOf(h)), h) catch {};
+            self.payload_index.put(self.backing, payloadKey(payloadOf(h)), h) catch {
+                self.payload_index_complete = false;
+            };
         }
 
         fn unindexPayloadLocked(self: *Self, h: *Header) void {
@@ -1256,8 +1273,15 @@ pub fn Heap(comptime Binding: type) type {
             // Lazily build the address-sorted index on first use within a
             // collection (reset by `collect`). The mark phase never allocates or
             // frees cells, so a snapshot stays valid for the whole phase.
-            if (!self.addr_index_built) self.buildAddrIndex();
+            if (!self.addr_index_built) {
+                if (self.markWorkPublicationFailed()) return null;
+                if (!self.buildAddrIndex()) return null;
+            }
             const items = self.addr_index.items;
+            // Disjoint extents sorted by `start`: reject out-of-range stack
+            // words (small ints, floats, stack/code addresses) in 2 compares.
+            if (items.len == 0 or address < items[0].start or address >= items[items.len - 1].end)
+                return null;
             // Binary search for the rightmost extent whose `start <= address`.
             var lo: usize = 0;
             var hi: usize = items.len;
@@ -1271,7 +1295,7 @@ pub fn Heap(comptime Binding: type) type {
             return null;
         }
 
-        fn buildAddrIndex(self: *Self) void {
+        fn buildAddrIndex(self: *Self) bool {
             // Snapshot the all-list under `alloc_lock` so a peer mutator's
             // `create` (which prepends to `all`) can't race the walk. New cells
             // born after this snapshot aren't in the index — fine: they are born
@@ -1279,6 +1303,10 @@ pub fn Heap(comptime Binding: type) type {
             if (self.syncAllocMetadata()) self.lockAlloc();
             defer if (self.syncAllocMetadata()) self.unlockAlloc();
             self.addr_index.clearRetainingCapacity();
+            self.addr_index.ensureTotalCapacity(self.aux, self.live_cells) catch {
+                self.noteMarkWorkFailure();
+                return false;
+            };
             var it = self.cellIterator();
             while (it.next()) |h| {
                 const start = @intFromPtr(payloadOf(h));
@@ -1291,10 +1319,9 @@ pub fn Heap(comptime Binding: type) type {
                     .end = start + size,
                     .header = h,
                 }) catch {
-                    // On OOM, fall back to leaving the index partial; a missed
-                    // interior pointer is a missed (conservative) root, which is
-                    // unsound, so panic rather than silently under-mark.
-                    std.debug.panic("GC: out of memory building conservative address index", .{});
+                    self.addr_index.clearRetainingCapacity();
+                    self.noteMarkWorkFailure();
+                    return false;
                 };
             }
             std.mem.sort(AddrEntry, self.addr_index.items, {}, struct {
@@ -1303,6 +1330,7 @@ pub fn Heap(comptime Binding: type) type {
                 }
             }.lessThan);
             self.addr_index_built = true;
+            return true;
         }
 
         inline fn allocateCellSlab(self: *Self, comptime T: type) ![]align(16) u8 {
@@ -1499,6 +1527,9 @@ pub fn Heap(comptime Binding: type) type {
                 if (!owned_enumeration) {
                     private_tail.?.next = self.all;
                     self.all = private_head;
+                }
+                if (!self.bindingUsesOwnedCellStorage(total)) {
+                    for (out) |payload| self.indexPayloadLocked(headerOf(payload));
                 }
                 self.live_cells += out.len;
                 self.bytes_live += total * out.len;
@@ -2819,6 +2850,7 @@ pub fn Heap(comptime Binding: type) type {
             std.debug.assert(self.bytes_live >= cycle_reclaimed_bytes);
             self.live_cells -= cycle_reclaimed_cells;
             self.bytes_live -= cycle_reclaimed_bytes;
+            if (self.live_cells == 0) self.payload_index_complete = true;
             // Every collection kind traverses the complete young prefix. A
             // minor retains sub-threshold survivors in that prefix; a full
             // explicitly tenures every survivor and resets the frontier.
@@ -2958,6 +2990,7 @@ pub fn Heap(comptime Binding: type) type {
             self.all = null;
             self.payload_index.deinit(self.backing);
             self.payload_index = .empty;
+            self.payload_index_complete = true;
             self.live_cells = 0;
             self.bytes_live = 0;
             self.last_full_collection_bytes = 0;
