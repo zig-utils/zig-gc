@@ -1,0 +1,54 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0-dev.1441+d5181a9c9
+
+      - name: Validate tag matches build.zig.zon and package.json
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          ZON_VERSION=$(sed -nE 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' build.zig.zon | head -n 1)
+          PKG_VERSION=$(sed -nE 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' package.json | head -n 1)
+          echo "Tag: $TAG | build.zig.zon: v$ZON_VERSION | package.json: v$PKG_VERSION"
+          test "v${ZON_VERSION}" = "${TAG}"
+          test "v${PKG_VERSION}" = "${TAG}"
+          test -s CHANGELOG.md
+
+      - name: Verify formatting and unit tests
+        run: |
+          zig build fmt
+          zig build test
+          zig build test -Dlink-libc=false
+
+      - name: Publish to Pantry and create GitHub Release
+        uses: pantry-pm/pantry/packages/action@48a1efe6712b927f0ef131f9ac839d86cbabdf5b
+        with:
+          install: 'false'
+          publish: zig
+          release: 'true'
+          release-tag: ${{ github.ref_name }}
+          release-changelog: CHANGELOG.md
+          release-attach-changelog: both
+          release-files: none
+          release-checksums: sha256
+          release-token: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          PANTRY_TOKEN: ${{ secrets.PANTRY_TOKEN }}

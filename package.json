@@ -1,0 +1,20 @@
+{
+  "name": "zig-gc",
+  "version": "0.0.1",
+  "description": "High-performance embeddable garbage collector library for Zig (precise & conservative tracing, generational moving nursery, incremental/parallel mark-sweep, 64KiB SlabPool)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zig-utils/zig-gc.git"
+  },
+  "scripts": {
+    "test": "zig build test",
+    "test:all": "zig build test && zig build test -Dlink-libc=false && zig build test -Doptimize=ReleaseSafe",
+    "fmt": "zig build fmt",
+    "bench": "zig build bench -Doptimize=ReleaseFast",
+    "release": "pantry release patch --yes",
+    "release:patch": "pantry release patch --yes",
+    "release:minor": "pantry release minor --yes",
+    "release:major": "pantry release major --yes"
+  }
+}
