@@ -369,6 +369,7 @@ pub fn Heap(comptime Binding: type) type {
         sweep_cursor: ?*Header = null,
         sweep_survivors_head: ?*Header = null,
         sweep_survivors_tail: ?*Header = null,
+        sweep_new_tail: ?*Header = null,
         /// Intrusive young-only list used when `ownedCellIterator` replaces
         /// `all`, keeping minor whiten/weak/sweep strictly O(young) instead of
         /// scanning every old cell in owned storage.
@@ -981,6 +982,7 @@ pub fn Heap(comptime Binding: type) type {
 
         pub fn setPayloadIndexEnabled(self: *Self, enabled: bool) void {
             std.debug.assert(!self.marking.load(.acquire));
+            self.finishSweeping();
             if (self.syncAllocMetadata()) self.lockAlloc();
             defer if (self.syncAllocMetadata()) self.unlockAlloc();
             self.payload_index_enabled = enabled;
@@ -2076,6 +2078,7 @@ pub fn Heap(comptime Binding: type) type {
             if (owned_enumeration) {
                 if (nursery) self.young_all = h;
             } else {
+                if (self.sweeping and self.all == null) self.sweep_new_tail = h;
                 self.all = h;
             }
             self.indexPayloadLocked(h);
@@ -2283,6 +2286,7 @@ pub fn Heap(comptime Binding: type) type {
                         self.young_all = private_head;
                     }
                 } else {
+                    if (self.sweeping and self.all == null) self.sweep_new_tail = private_tail;
                     private_tail.?.next = self.all;
                     self.all = private_head;
                 }
@@ -2360,6 +2364,14 @@ pub fn Heap(comptime Binding: type) type {
             self.writeBarrierUnified(owner, cell);
         }
 
+        inline fn isBarrierOwnerOld(self: *const Self, flags: u8) bool {
+            return (flags & header_young) == 0 or (self.sweeping and (flags & header_marked) != 0);
+        }
+
+        inline fn isBarrierChildYoung(self: *const Self, flags: u8) bool {
+            return (flags & header_young) != 0 and (!self.sweeping or (flags & header_marked) == 0);
+        }
+
         /// Fast owner-aware barrier for exact live managed payloads allocated by
         /// this heap. Unlike `writeBarrierFrom`, this deliberately does not
         /// classify arbitrary pointers through the live-payload index. The
@@ -2376,10 +2388,12 @@ pub fn Heap(comptime Binding: type) type {
                 // cache line when marking is inactive.
                 const parent = headerOf(owner);
                 std.debug.assert(parent.magic == header_magic);
-                if ((@atomicLoad(u8, &parent.flags, .acquire) & (header_young | header_remembered_owner)) == 0) {
+                const parent_flags = @atomicLoad(u8, &parent.flags, .acquire);
+                if (self.isBarrierOwnerOld(parent_flags) and (parent_flags & header_remembered_owner) == 0) {
                     const child = headerOf(cell);
                     std.debug.assert(child.magic == header_magic);
-                    if (headerFlagLoad(child, header_young, .acquire)) self.rememberOwner(parent);
+                    if (self.isBarrierChildYoung(@atomicLoad(u8, &child.flags, .acquire)))
+                        self.rememberOwner(parent);
                 }
             }
             if (is_marking) {
@@ -2404,13 +2418,15 @@ pub fn Heap(comptime Binding: type) type {
             for (children) |child_opt| {
                 const ptr = child_opt orelse continue;
                 const child = self.headerForPayload(ptr) orelse continue;
-                if (nursery and !owner_carded and headerFlagLoad(child, header_young, .acquire)) {
+                if (nursery and !owner_carded and self.isBarrierChildYoung(@atomicLoad(u8, &child.flags, .acquire))) {
                     if (!owner_checked) {
                         owner_checked = true;
                         if (owner) |owner_ptr| {
                             if (self.headerForPayload(owner_ptr)) |parent| {
-                                if (!headerFlagLoad(parent, header_young, .acquire)) {
+                                const pflags = @atomicLoad(u8, &parent.flags, .acquire);
+                                if (self.isBarrierOwnerOld(pflags)) {
                                     old_parent = parent;
+                                    if ((pflags & header_remembered_owner) != 0) owner_carded = true;
                                 } else {
                                     // Young owner needs no remembered card for any child.
                                     owner_carded = true;
@@ -2450,7 +2466,7 @@ pub fn Heap(comptime Binding: type) type {
                 self.nursery_force_full.store(true, .release);
                 return;
             };
-            if (!headerFlagLoad(h, header_young, .acquire)) self.rememberOwner(h);
+            if (self.isBarrierOwnerOld(@atomicLoad(u8, &h.flags, .acquire))) self.rememberOwner(h);
         }
 
         fn writeBarrierUnified(self: *Self, owner: ?*anyopaque, cell: ?*anyopaque) void {
@@ -2470,7 +2486,8 @@ pub fn Heap(comptime Binding: type) type {
                 }
                 return;
             };
-            if (nursery and headerFlagLoad(child, header_young, .acquire)) {
+            const child_flags = @atomicLoad(u8, &child.flags, .acquire);
+            if (nursery and self.isBarrierChildYoung(child_flags)) {
                 self.rememberYoungChild(owner, child);
             }
             if (is_marking) {
@@ -2481,7 +2498,8 @@ pub fn Heap(comptime Binding: type) type {
         fn rememberYoungChild(self: *Self, owner: ?*anyopaque, child: *Header) void {
             if (owner) |owner_ptr| {
                 if (self.headerForPayload(owner_ptr)) |parent| {
-                    if ((@atomicLoad(u8, &parent.flags, .acquire) & (header_young | header_remembered_owner)) == 0)
+                    const parent_flags = @atomicLoad(u8, &parent.flags, .acquire);
+                    if (self.isBarrierOwnerOld(parent_flags) and (parent_flags & header_remembered_owner) == 0)
                         self.rememberOwner(parent);
                     return;
                 }
@@ -2858,6 +2876,7 @@ pub fn Heap(comptime Binding: type) type {
             self.young_bytes = 0;
             self.sweep_survivors_head = null;
             self.sweep_survivors_tail = null;
+            self.sweep_new_tail = null;
             self.sweeping = true;
             if (self.sweep_cursor == null) _ = self.sweepStep(0);
         }
@@ -2925,25 +2944,26 @@ pub fn Heap(comptime Binding: type) type {
 
             if (self.sweep_cursor != null) return false;
 
-            // Splice tenured survivors onto the tail of `self.all` so newly
-            // allocated young cells remain strictly ahead of old cells.
+            // Splice tenured survivors onto the tail of `self.all` in O(1) so
+            // newly allocated young cells remain strictly ahead of old cells.
             if (self.sweep_survivors_head) |surv_head| {
-                if (self.all) |new_head| {
-                    var tail = new_head;
-                    while (tail.next) |nxt| tail = nxt;
+                if (self.sweep_new_tail) |tail| {
+                    std.debug.assert(self.all != null and tail.next == null);
                     tail.next = surv_head;
                 } else {
+                    std.debug.assert(self.all == null);
                     self.all = surv_head;
                 }
             }
             self.sweep_survivors_head = null;
             self.sweep_survivors_tail = null;
+            self.sweep_new_tail = null;
             self.sweeping = false;
             if (self.live_cells == 0) self.payload_index_complete = true;
             self.collections += 1;
             self.full_collections += 1;
-            self.last_full_collection_bytes = self.bytes_live;
-            self.threshold_bytes = self.nextFullThreshold(self.bytes_live +| self.external_bytes.load(.acquire));
+            self.last_full_collection_bytes = self.bytes_live - self.young_bytes;
+            self.threshold_bytes = self.nextFullThreshold((self.bytes_live - self.young_bytes) +| self.external_bytes.load(.acquire));
             self.young_marks_clear = true;
             self.nursery_force_full.store(false, .release);
             self.trimCollectorScratch();
