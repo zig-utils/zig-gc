@@ -3,6 +3,7 @@
 //! zig-utils/zig-js `docs/threads/P7-gc-design.md`.
 
 pub const Heap = @import("heap.zig").Heap;
+pub const SlabPool = @import("slab_pool.zig").SlabPool;
 pub const CollectionPhaseBoundary = @import("heap.zig").CollectionPhaseBoundary;
 pub const InteriorOwnership = @import("heap.zig").InteriorOwnership;
 pub const RelocationRecord = @import("heap.zig").RelocationRecord;
@@ -12,5 +13,6 @@ pub const StableCellId = @import("heap.zig").StableCellId;
 
 test {
     _ = @import("heap.zig");
+    _ = @import("slab_pool.zig");
     _ = @import("heap_test.zig");
 }
