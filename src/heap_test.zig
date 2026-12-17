@@ -5300,3 +5300,147 @@ test "in-header forwarding compacts mixed pinned/moved graphs and packs Relocati
     try std.testing.expectEqual(rt.roots.items[0], rt.roots.items[1].peer.?);
     try heap.verifyHeap();
 }
+
+test "free_batch_unpublishes, commitRelocationBatch, unpublishCellAllocationBatch, and setAutoTrimScratch" {
+    const a = std.testing.allocator;
+    const FastSlabRT = struct {
+        pub const Kind = enum { node, big };
+        pub const free_batch_unpublishes = true;
+        const Node = struct { next: ?*anyopaque = null, id: u32 = 0 };
+        const Big = struct { tag: u64 = 0 };
+
+        pool: SlabPool,
+        roots: std.ArrayListUnmanaged(*anyopaque) = .empty,
+        unpublish_calls: usize = 0,
+        commit_batch_calls: usize = 0,
+
+        pub fn hasWeakWork(_: *@This()) bool {
+            return false;
+        }
+        pub fn needsFinalize(_: Kind) bool {
+            return false;
+        }
+        pub fn usesOwnedCellStorage(self: *@This(), total: usize) bool {
+            return self.pool.usesOwnedCellStorage(total);
+        }
+        pub fn allCellsUseOwnedStorage(self: *@This()) bool {
+            return self.pool.allCellsUseOwnedStorage();
+        }
+        pub fn ownsCellAllocation(self: *@This(), alloc: *anyopaque) bool {
+            return self.pool.ownsCellAllocation(alloc);
+        }
+        pub fn ownedCellIterator(self: *@This()) SlabPool.Iterator {
+            return self.pool.ownedCellIterator();
+        }
+        pub fn allocateCellBatch(self: *@This(), total: usize, out: []*anyopaque) usize {
+            return self.pool.allocateCellBatch(total, out);
+        }
+        pub fn publishCellAllocation(self: *@This(), alloc: *anyopaque, total: usize) void {
+            self.pool.publishCellAllocation(alloc, total);
+        }
+        pub fn publishCellAllocationBatch(self: *@This(), payloads: []*anyopaque, total: usize, off: usize) void {
+            self.pool.publishCellAllocationBatch(payloads, total, off);
+        }
+        pub fn unpublishCellAllocation(self: *@This(), alloc: *anyopaque, total: usize) void {
+            self.unpublish_calls += 1;
+            self.pool.unpublishCellAllocation(alloc, total);
+        }
+        pub fn freeCellStorageBatch(self: *@This(), total: usize, allocs: []*anyopaque) void {
+            self.pool.freeCellStorageBatch(total, allocs);
+        }
+        pub fn reserveRelocationCell(self: *@This(), total: usize) ?*anyopaque {
+            return self.pool.reserveRelocationCell(total);
+        }
+        pub fn releaseRelocationReservation(self: *@This(), alloc: *anyopaque, total: usize) void {
+            self.pool.releaseRelocationReservation(alloc, total);
+        }
+        pub fn commitRelocationCell(self: *@This(), old: *anyopaque, new: *anyopaque, total: usize) void {
+            self.pool.commitRelocationCell(old, new, total);
+        }
+        pub fn commitRelocationBatch(self: *@This(), total: usize, old: []*anyopaque, new: []*anyopaque) void {
+            self.commit_batch_calls += 1;
+            self.pool.commitRelocationBatch(total, old, new);
+        }
+        pub fn canRelocate(_: *@This(), _: *anyopaque, _: Kind) bool {
+            return true;
+        }
+        pub fn relocateRoots(self: *@This(), v: anytype) void {
+            for (self.roots.items) |*r| r.* = v.resolve(r.*);
+        }
+        pub fn relocateCell(_: *@This(), cell: *anyopaque, kind: Kind, v: anytype) void {
+            if (kind == .node) {
+                const n: *Node = @ptrCast(@alignCast(cell));
+                if (n.next) |nxt| n.next = v.resolve(nxt);
+            }
+        }
+        pub fn traceRoots(self: *@This(), v: anytype) void {
+            for (self.roots.items) |r| v.markNonNull(r);
+        }
+        pub fn trace(cell: *anyopaque, kind: Kind, v: anytype) void {
+            if (kind == .node) {
+                const n: *Node = @ptrCast(@alignCast(cell));
+                v.mark(n.next);
+            }
+        }
+        pub fn finalize(_: *@This(), _: *anyopaque, _: Kind) void {}
+    };
+
+    var rt = FastSlabRT{ .pool = SlabPool.init(a) };
+    defer rt.roots.deinit(a);
+    defer rt.pool.deinit();
+
+    var heap = Heap(FastSlabRT).init(rt.pool.allocator(), &rt);
+    defer heap.deinit();
+    heap.setNurseryEnabled(true);
+    heap.setAutoTrimScratch(false);
+
+    // Allocate 200 live small nodes + 1 large node + 5000 dead young nodes.
+    var prev: ?*anyopaque = null;
+    for (0..200) |i| {
+        const n = try heap.createInit(FastSlabRT.Node, .node, .{ .next = prev, .id = @intCast(i + 1) });
+        prev = n;
+    }
+    const big = try heap.createExtra(FastSlabRT.Big, 2048, .big);
+    big.* = .{ .tag = 0x1234_5678 };
+    const head = try heap.createInit(FastSlabRT.Node, .node, .{ .next = prev, .id = 999 });
+    try rt.roots.appendSlice(a, &.{ head, big });
+
+    var batch: [64]*FastSlabRT.Node = undefined;
+    var dead_created: usize = 0;
+    while (dead_created < 5000) {
+        const want = @min(batch.len, 5000 - dead_created);
+        const got = try heap.createBatch(FastSlabRT.Node, .node, batch[0..want]);
+        for (batch[0..got]) |item| item.* = .{};
+        dead_created += got;
+    }
+
+    // Minor sweep reclaims 5000 dead cells with ZERO per-cell `unpublishCellAllocation` calls!
+    heap.collectYoung();
+    try std.testing.expectEqual(@as(usize, 0), rt.unpublish_calls);
+    try std.testing.expectEqual(@as(usize, 202), heap.live_cells);
+    // Because `auto_trim_scratch == false`, mark_stack retained its >= 5202 capacity.
+    try std.testing.expect(heap.mark_stack.capacity >= 5000);
+    heap.trimCollectorScratch();
+    try std.testing.expectEqual(@as(usize, 0), heap.mark_stack.capacity);
+
+    // Compact both the 201 small nodes and the >1KiB large node via `commitRelocationBatch`!
+    const compacted = heap.collectAndCompact();
+    try std.testing.expectEqual(Heap(FastSlabRT).CompactionStatus.compacted, compacted.status);
+    try std.testing.expectEqual(@as(usize, 202), compacted.moved_cells);
+    try std.testing.expect(rt.commit_batch_calls >= 4); // >= 4 batches (201 small + 1 large)
+    const moved_big: *FastSlabRT.Big = @ptrCast(@alignCast(rt.roots.items[1]));
+    try std.testing.expectEqual(@as(u64, 0x1234_5678), moved_big.tag);
+    try heap.verifyHeap();
+
+    // Also test direct `SlabPool.unpublishCellAllocationBatch` coalescing.
+    var raw_ptrs: [2]*anyopaque = .{
+        Heap(FastSlabRT).headerOf(rt.roots.items[0]),
+        Heap(FastSlabRT).headerOf(rt.roots.items[1]),
+    };
+    rt.pool.unpublishCellAllocationBatch(&raw_ptrs, 0);
+    try std.testing.expect(!rt.pool.ownsCellAllocation(raw_ptrs[0]));
+    try std.testing.expect(!rt.pool.ownsCellAllocation(raw_ptrs[1]));
+    // Re-publish so heap.deinit() cleans up cleanly.
+    rt.pool.publishCellAllocation(raw_ptrs[0], 0);
+    rt.pool.publishCellAllocation(raw_ptrs[1], 0);
+}
