@@ -3753,14 +3753,20 @@ pub fn Heap(comptime Binding: type) type {
             return result;
         }
 
-        fn repairHeaderList(head: *?*Header, visitor: *const RelocationVisitorType) void {
+        fn repairHeaderList(head: *?*Header, visitor: *const RelocationVisitorType, comptime minor_prefix_only: bool) void {
             const first = head.* orelse return;
+            if (minor_prefix_only and (first.flags & (header_young | header_minor_survivor)) == 0) return;
             var resolved_cur = headerOf(visitor.resolve(payloadOf(first)));
             head.* = resolved_cur;
             var old_cursor: ?*Header = first;
             while (old_cursor) |old_header| {
                 const old_next = old_header.next;
                 if (old_next) |next| {
+                    if (minor_prefix_only and (next.flags & (header_young | header_minor_survivor)) == 0) {
+                        resolved_cur.next = next;
+                        break;
+                    }
+                    if (next.next) |nxt2| @prefetch(nxt2, .{ .rw = .read, .locality = 0 });
                     const resolved_next = headerOf(visitor.resolve(payloadOf(next)));
                     resolved_cur.next = resolved_next;
                     resolved_cur = resolved_next;
@@ -3933,8 +3939,11 @@ pub fn Heap(comptime Binding: type) type {
             for (records.items) |*record| record.state = .rewritten;
 
             // Repair the intrusive list(s) before freeing any old header.
-            repairHeaderList(&self.all, &visitor);
-            repairHeaderList(&self.young_all, &visitor);
+            if (selection == .minor_survivor)
+                repairHeaderList(&self.all, &visitor, true)
+            else
+                repairHeaderList(&self.all, &visitor, false);
+            repairHeaderList(&self.young_all, &visitor, false);
 
             if (selection == .minor_survivor and self.minor_survivors_complete) {
                 // Clear survivor flags on pinned (unmoved) minor survivors
