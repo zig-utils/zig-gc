@@ -504,6 +504,12 @@ pub fn Heap(comptime Binding: type) type {
         /// mostly cache misses). Any abandoned attempt can leave marks behind,
         /// so it clears this and the next minor whitens explicitly.
         young_marks_clear: bool = true,
+        /// True while NO cell in the heap carries `header_marked`. A completed
+        /// non-parallel sweep clears `header_marked` on every survivor as it
+        /// walks it, allowing the next full collection to skip the entire O(N)
+        /// whiten pass. Aborted cycles and parallel sweeps clear this flag so
+        /// the next full cycle whitens explicitly.
+        all_marks_clear: bool = true,
         /// Weak-pass attribution: `isLive` notes a young referent here while the
         /// sweep runs a binding weak hook for one cell.
         weak_probe_young: bool = false,
@@ -2350,6 +2356,7 @@ pub fn Heap(comptime Binding: type) type {
                 self.young_bytes += total;
             }
             if (born_grey) {
+                self.all_marks_clear = false;
                 if (self.concurrent.load(.acquire)) {
                     // Allocated on the mutator thread during a concurrent mark.
                     // Born marked (survives this cycle). Leaf kinds have no
@@ -2945,6 +2952,7 @@ pub fn Heap(comptime Binding: type) type {
                 return true;
             }
             if ((h.flags & header_marked) != 0) return false;
+            self.all_marks_clear = false;
             headerFlagSetPlain(h, header_marked);
             self.marked_count += 1;
             return true;
@@ -3056,13 +3064,18 @@ pub fn Heap(comptime Binding: type) type {
             self.publishCollectionPhase(.full_prepare_begin);
             self.collection_kind = .full;
             _ = self.closeAndFoldPublicationShards();
-            var it = self.cellIterator();
-            while (it.next()) |h| {
-                if (!it.use_owned) {
-                    if (h.next) |nxt| @prefetch(nxt, .{ .rw = .read, .locality = 0 });
+            if (!self.all_marks_clear or self.parallel) {
+                var it = self.cellIterator();
+                while (it.next()) |h| {
+                    if (!it.use_owned) {
+                        if (h.next) |nxt| @prefetch(nxt, .{ .rw = .read, .locality = 0 });
+                    }
+                    headerFlagClearPlain(h, header_marked);
                 }
-                headerFlagClearPlain(h, header_marked);
+            } else if (debug_build) {
+                self.assertAllMarksClear();
             }
+            self.all_marks_clear = false;
             self.marked_count = 0;
             self.mark_stack.clearRetainingCapacity();
             self.weak_containers.clearRetainingCapacity();
@@ -3225,10 +3238,12 @@ pub fn Heap(comptime Binding: type) type {
                 const total = header_stride + headerPayloadSize(h);
                 if (headerFlagLoad(h, header_marked, .monotonic)) {
                     if ((h.flags & header_young) != 0) {
-                        h.flags &= ~(header_young | header_young_edge);
+                        h.flags &= ~(header_young | header_young_edge | header_marked);
                         h.age = tenured_age;
                         promoted_cells += 1;
                         promoted_bytes += total;
+                    } else {
+                        headerFlagClearPlain(h, header_marked);
                     }
                     h.next = null;
                     if (self.sweep_survivors_tail) |tail| {
@@ -3289,6 +3304,7 @@ pub fn Heap(comptime Binding: type) type {
             self.last_full_collection_bytes = self.bytes_live - self.young_bytes;
             self.threshold_bytes = self.nextFullThreshold((self.bytes_live - self.young_bytes) +| self.external_bytes.load(.acquire));
             self.young_marks_clear = true;
+            self.all_marks_clear = true;
             self.nursery_force_full.store(false, .release);
             self.trimCollectorScratch();
             self.publishCollectionPhase(.full_sweep_end);
@@ -4220,6 +4236,13 @@ pub fn Heap(comptime Binding: type) type {
             }
         }
 
+        fn assertAllMarksClear(self: *Self) void {
+            var it = self.cellIterator();
+            while (it.next()) |h| {
+                std.debug.assert(!headerFlagLoad(h, header_marked, .monotonic));
+            }
+        }
+
         fn clearMinorSurvivorFlags(self: *Self) void {
             if (self.minor_survivors_complete) {
                 for (self.minor_survivors.items) |header| {
@@ -4318,6 +4341,7 @@ pub fn Heap(comptime Binding: type) type {
                 }
                 headerFlagStore(h, header_marked, false, .monotonic);
             }
+            self.all_marks_clear = false;
             self.marked_count = 0;
             self.mark_stack.clearRetainingCapacity();
             self.weak_containers.clearRetainingCapacity();
@@ -4575,6 +4599,7 @@ pub fn Heap(comptime Binding: type) type {
         fn abortMarkAttempt(self: *Self) void {
             const aborted_kind = self.collection_kind;
             self.young_marks_clear = false;
+            self.all_marks_clear = false;
             self.marking.store(false, .release);
             self.concurrent.store(false, .release);
             self.lockBarrier();
@@ -4811,13 +4836,9 @@ pub fn Heap(comptime Binding: type) type {
                             };
                         }
                         if (!self.parallel) {
-                            var updated = flags & ~header_young_edge;
+                            var updated = flags & ~(header_young_edge | header_marked);
                             if (set_survivor) updated |= header_minor_survivor;
-                            if (promote) {
-                                updated &= ~header_young;
-                            } else {
-                                updated &= ~header_marked;
-                            }
+                            if (promote) updated &= ~header_young;
                             h.flags = updated;
                         } else {
                             var clear_mask: u8 = if (young_edge) header_young_edge else 0;
@@ -4843,6 +4864,8 @@ pub fn Heap(comptime Binding: type) type {
                             cycle_retained_young_cells += 1;
                             cycle_retained_young_bytes += total;
                         }
+                    } else if (!self.parallel) {
+                        headerFlagClearPlain(h, header_marked);
                     }
                     if (walk_young_all and unlink_from_young_all) {
                         if (prev) |p| p.next = next else self.young_all = next;
@@ -4922,6 +4945,11 @@ pub fn Heap(comptime Binding: type) type {
             if (!minor and (self.remembered_owners.items.len != 0 or self.remembered_targets.items.len != 0))
                 self.clearRemembered();
             self.young_marks_clear = true;
+            if (!minor) {
+                self.all_marks_clear = !self.parallel;
+            } else if (self.parallel) {
+                self.all_marks_clear = false;
+            }
             self.nursery_force_full.store(false, .release);
             self.trimCollectorScratch();
             return true;
@@ -5062,6 +5090,7 @@ pub fn Heap(comptime Binding: type) type {
             self.young_all = null;
             self.addr_index_built.store(false, .release);
             self.young_marks_clear = true;
+            self.all_marks_clear = true;
             self.payload_index.deinit(self.backing);
             self.payload_index = .empty;
             self.payload_index_complete = true;
