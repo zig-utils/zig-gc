@@ -127,20 +127,43 @@ pub const SlabPool = struct {
             var filled: usize = 0;
             var w: usize = self.free_hint;
             var scanned: usize = 0;
+            const stride: usize = self.slot_size;
             while (scanned < self.word_count and filled < out.len) : (scanned += 1) {
                 const valid = self.validMaskForWord(w);
-                var free_bits = (~self.alloc_bitmap[w]) & valid;
-                while (free_bits != 0 and filled < out.len) {
-                    const bit: BitShift = @intCast(@ctz(free_bits));
-                    const mask = @as(BitmapWord, 1) << bit;
-                    self.alloc_bitmap[w] |= mask;
-                    free_bits &= ~mask;
-                    out[filled] = self.slotAddress(w * bitmap_bits + bit);
-                    filled += 1;
+                var word = self.alloc_bitmap[w];
+                // Fast whole-word fill when the entire bitmap word is free.
+                if (word == 0 and valid == std.math.maxInt(BitmapWord) and out.len - filled >= bitmap_bits) {
+                    self.alloc_bitmap[w] = std.math.maxInt(BitmapWord);
+                    var ptr = self.data + (w * bitmap_bits) * stride;
+                    for (0..bitmap_bits) |_| {
+                        out[filled] = @ptrCast(ptr);
+                        ptr += stride;
+                        filled += 1;
+                    }
+                    if (filled == out.len) {
+                        self.free_hint = @intCast(w);
+                        break;
+                    }
+                    w += 1;
+                    if (w == self.word_count) w = 0;
+                    continue;
                 }
-                if (filled == out.len) {
-                    self.free_hint = @intCast(w);
-                    break;
+                var free_bits = (~word) & valid;
+                if (free_bits != 0) {
+                    const base_slot = w * bitmap_bits;
+                    while (free_bits != 0 and filled < out.len) {
+                        const bit: BitShift = @intCast(@ctz(free_bits));
+                        const mask = @as(BitmapWord, 1) << bit;
+                        word |= mask;
+                        free_bits &= ~mask;
+                        out[filled] = self.slotAddress(base_slot + bit);
+                        filled += 1;
+                    }
+                    self.alloc_bitmap[w] = word;
+                    if (filled == out.len) {
+                        self.free_hint = @intCast(w);
+                        break;
+                    }
                 }
                 w += 1;
                 if (w == self.word_count) w = 0;
@@ -463,6 +486,9 @@ pub const SlabPool = struct {
         defer sync.spinLockRelease(&self.registry_lock);
         var cached_base: usize = 0;
         var cached_chunk: ?*Chunk = null;
+        var pending_chunk: ?*Chunk = null;
+        var pending_word: usize = 0;
+        var pending_mask: BitmapWord = 0;
         for (payloads) |payload| {
             const addr = @intFromPtr(payload) - payload_offset;
             const base = addr & ~chunk_mask;
@@ -478,7 +504,22 @@ pub const SlabPool = struct {
                 continue;
             };
             const index = chunk.slotIndexOfExact(addr) orelse continue;
-            chunk.setLive(index, true);
+            const w = index >> bitmap_shift;
+            const bit: BitShift = @intCast(index & bitmap_mask);
+            const mask = @as(BitmapWord, 1) << bit;
+            if (pending_chunk == chunk and pending_word == w) {
+                pending_mask |= mask;
+            } else {
+                if (pending_chunk) |pc| {
+                    _ = pc.live_bitmap[pending_word].fetchOr(pending_mask, .release);
+                }
+                pending_chunk = chunk;
+                pending_word = w;
+                pending_mask = mask;
+            }
+        }
+        if (pending_chunk) |pc| {
+            _ = pc.live_bitmap[pending_word].fetchOr(pending_mask, .release);
         }
     }
 
@@ -493,6 +534,30 @@ pub const SlabPool = struct {
             return;
         }
         if (self.large_allocs.getPtr(addr)) |entry| entry.live = false;
+    }
+
+    fn flushReleasedWordClassLocked(
+        self: *SlabPool,
+        class_index: usize,
+        chunk: *Chunk,
+        word_index: usize,
+        clear_mask: BitmapWord,
+        released_count: u16,
+    ) bool {
+        std.debug.assert((chunk.alloc_bitmap[word_index] & clear_mask) == clear_mask);
+        chunk.alloc_bitmap[word_index] &= ~clear_mask;
+        _ = chunk.live_bitmap[word_index].fetchAnd(~clear_mask, .release);
+        chunk.allocated_count -= released_count;
+        if (word_index < chunk.free_hint) chunk.free_hint = @intCast(word_index);
+        if (chunk.allocated_count == 0) {
+            const before_count = self.class_chunk_counts[class_index];
+            self.reclaimEmptyChunkClassLocked(chunk, false);
+            if (self.class_chunk_counts[class_index] < before_count) return true;
+            self.linkPartialLocked(class_index, chunk);
+        } else if (!chunk.in_partial) {
+            self.linkPartialLocked(class_index, chunk);
+        }
+        return false;
     }
 
     pub fn freeCellStorageBatch(self: *SlabPool, total: usize, allocations: []*anyopaque) void {
@@ -511,6 +576,10 @@ pub const SlabPool = struct {
         defer sync.spinLockRelease(&self.class_locks[class_index].state);
         var cached_base: usize = 0;
         var cached_chunk: ?*Chunk = null;
+        var pending_chunk: ?*Chunk = null;
+        var pending_word: usize = 0;
+        var pending_mask: BitmapWord = 0;
+        var pending_count: u16 = 0;
         for (allocations) |allocation| {
             const addr = @intFromPtr(allocation);
             const base = addr & ~chunk_mask;
@@ -526,23 +595,34 @@ pub const SlabPool = struct {
             };
             if (chunk_opt) |chunk| {
                 const index = chunk.slotIndexOfExact(addr) orelse unreachable;
-                chunk.releaseSlot(index);
-                if (chunk.allocated_count == 0) {
-                    const before_count = self.class_chunk_counts[class_index];
-                    self.reclaimEmptyChunkClassLocked(chunk, false);
-                    if (self.class_chunk_counts[class_index] < before_count) {
-                        cached_base = 0;
-                        cached_chunk = null;
-                    } else {
-                        self.linkPartialLocked(class_index, chunk);
+                const w = index >> bitmap_shift;
+                const bit: BitShift = @intCast(index & bitmap_mask);
+                const mask = @as(BitmapWord, 1) << bit;
+                if (pending_chunk == chunk and pending_word == w) {
+                    std.debug.assert((pending_mask & mask) == 0);
+                    pending_mask |= mask;
+                    pending_count += 1;
+                } else {
+                    if (pending_chunk) |pc| {
+                        if (self.flushReleasedWordClassLocked(class_index, pc, pending_word, pending_mask, pending_count)) {
+                            if (cached_chunk == pc) {
+                                cached_base = 0;
+                                cached_chunk = null;
+                            }
+                        }
                     }
-                } else if (!chunk.in_partial) {
-                    self.linkPartialLocked(class_index, chunk);
+                    pending_chunk = chunk;
+                    pending_word = w;
+                    pending_mask = mask;
+                    pending_count = 1;
                 }
             } else {
                 const raw: [*]align(16) u8 = @ptrCast(@alignCast(allocation));
                 self.backing.free(raw[0..total]);
             }
+        }
+        if (pending_chunk) |pc| {
+            _ = self.flushReleasedWordClassLocked(class_index, pc, pending_word, pending_mask, pending_count);
         }
     }
 
