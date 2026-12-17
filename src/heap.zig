@@ -1799,7 +1799,14 @@ pub fn Heap(comptime Binding: type) type {
 
         /// Begin an incremental mark: whiten all cells and grey the roots. The
         /// mutator then runs between `markStep`s with the `writeBarrier` active.
+        /// Single-mutator only; multi-mutator heaps must use `collect()` (STW)
+        /// or `beginConcurrentMarkParallel()`.
         pub fn startMarking(self: *Self) void {
+            std.debug.assert(!self.parallel);
+            self.startMarkingInternal();
+        }
+
+        fn startMarkingInternal(self: *Self) void {
             self.beginMarkAttempt();
             self.publishCollectionPhase(.full_prepare_begin);
             self.collection_kind = .full;
@@ -1843,6 +1850,11 @@ pub fn Heap(comptime Binding: type) type {
         /// barrier keeps shading during mutation, "drained" is not final until
         /// `finishMarking` re-checks under a stop.
         pub fn markStep(self: *Self, budget: usize) bool {
+            std.debug.assert(!self.parallel);
+            return self.markStepInternal(budget);
+        }
+
+        fn markStepInternal(self: *Self, budget: usize) bool {
             var v = Visitor{ .heap = self };
             var n: usize = 0;
             while (self.mark_stack.pop()) |h| {
@@ -1859,15 +1871,19 @@ pub fn Heap(comptime Binding: type) type {
         /// insertion barrier doesn't: a reachable-but-white cell the mutator
         /// moved onto a *root* (an operand stack, a native frame, the microtask
         /// queue) after `startMarking` snapshotted them. Heap→heap moves are
-        /// covered by the barrier; root moves are covered here. (For a
-        /// stop-the-world `collect()` no mutation happened, so this re-scan only
-        /// re-touches already-marked roots — cheap and harmless.)
+        /// covered by the barrier; root moves are covered here.
         pub fn finishMarking(self: *Self) void {
+            self.finishMarkingInternal(true);
+        }
+
+        fn finishMarkingInternal(self: *Self, rescan_roots: bool) void {
             std.debug.assert(self.marking.load(.acquire));
             var v = Visitor{ .heap = self };
-            Binding.traceRoots(self.ctx, &v);
-            while (self.mark_stack.pop()) |h| {
-                Binding.trace(payloadOf(h), h.kind, &v);
+            if (rescan_roots) {
+                Binding.traceRoots(self.ctx, &v);
+                while (self.mark_stack.pop()) |h| {
+                    Binding.trace(payloadOf(h), h.kind, &v);
+                }
             }
             if (self.markWorkPublicationFailed()) {
                 self.abortMarkAttempt();
@@ -1886,12 +1902,12 @@ pub fn Heap(comptime Binding: type) type {
         }
 
         /// A full stop-the-world cycle: mark from roots, clear dead weak edges,
-        /// sweep (finalizing) the white cells. Equivalent to
-        /// `startMarking` + drain + `finishMarking`, kept as the default.
+        /// sweep (finalizing) the white cells. Avoids the redundant second root
+        /// scan that incremental `finishMarking` needs after mutator execution.
         pub fn collect(self: *Self) void {
-            self.startMarking();
-            _ = self.markStep(0); // drain fully
-            self.finishMarking();
+            self.startMarkingInternal();
+            _ = self.markStepInternal(0); // drain fully
+            self.finishMarkingInternal(false);
         }
 
         /// Run a full collection and then compact every live cell accepted by
@@ -2287,7 +2303,7 @@ pub fn Heap(comptime Binding: type) type {
         /// running): whitens all cells and greys the roots into `mark_stack`,
         /// then flips `concurrent` on so mutators route through `barrier_buf`.
         pub fn beginConcurrentMark(self: *Self) void {
-            self.startMarking(); // whiten + trace roots into mark_stack
+            self.startMarkingInternal(); // whiten + trace roots into mark_stack
             self.barrier_buf.clearRetainingCapacity();
             // Every pre-existing cell can win the white->grey claim at most
             // once. Reserve that exact upper bound before mutators resume so
@@ -2391,11 +2407,11 @@ pub fn Heap(comptime Binding: type) type {
             self.lockBarrier();
             const handed = self.barrier_buf.items.len;
             if (handed > 0) {
-                if (self.appendMarkSlice(self.barrier_buf.items)) {
-                    self.barrier_buf.clearRetainingCapacity();
-                } else {
-                    v.oom = true;
-                }
+                // `mark_stack` was just drained to empty. Swapping backing
+                // buffers hands off in O(1) with zero copy or allocation under
+                // `barrier_lock` while preserving pre-reserved capacity.
+                std.debug.assert(self.mark_stack.items.len == 0);
+                std.mem.swap(std.ArrayListUnmanaged(*Header), &self.mark_stack, &self.barrier_buf);
             }
             self.unlockBarrier();
             return handed == 0 and self.mark_stack.items.len == 0;
@@ -2489,14 +2505,7 @@ pub fn Heap(comptime Binding: type) type {
             // barrier does NOT cover — so their (possibly white) parents survive.
             self.lockAlloc();
             if (self.appendMarkSlice(self.born_concurrent.items)) self.born_concurrent.clearRetainingCapacity();
-            var deferred_published = true;
-            for (self.deferred_trace.items) |h| {
-                if (!self.appendMarkHeader(h)) {
-                    deferred_published = false;
-                    break;
-                }
-            }
-            if (deferred_published) self.deferred_trace.clearRetainingCapacity();
+            if (self.appendMarkSlice(self.deferred_trace.items)) self.deferred_trace.clearRetainingCapacity();
             self.unlockAlloc();
             if (self.markWorkPublicationFailed()) return false;
             // Re-scan the collector-safe roots (the driver leaves `traceRoots` in
@@ -2506,18 +2515,23 @@ pub fn Heap(comptime Binding: type) type {
             // already-marked (see the doc comment), so the loop terminates.
             Binding.traceRoots(self.ctx, &v);
             var passes: usize = 0;
+            var drained = false;
             while (passes < 64) : (passes += 1) {
                 while (self.mark_stack.pop()) |h| Binding.trace(payloadOf(h), h.kind, &v);
                 self.lockBarrier();
                 const handed = self.barrier_buf.items.len;
                 if (handed > 0) {
-                    if (self.appendMarkSlice(self.barrier_buf.items)) self.barrier_buf.clearRetainingCapacity();
+                    std.debug.assert(self.mark_stack.items.len == 0);
+                    std.mem.swap(std.ArrayListUnmanaged(*Header), &self.mark_stack, &self.barrier_buf);
                 }
                 self.unlockBarrier();
                 if (self.markWorkPublicationFailed()) return false;
-                if (handed == 0 and self.mark_stack.items.len == 0) break;
+                if (handed == 0 and self.mark_stack.items.len == 0) {
+                    drained = true;
+                    break;
+                }
             }
-            if (self.markWorkPublicationFailed()) return false;
+            if (!drained or self.mark_stack.items.len != 0 or self.markWorkPublicationFailed()) return false;
             // Sweep ONLY if no peer allocated during the trace/drain above — i.e.
             // `born_concurrent` is still empty. A non-empty list means new cells
             // were born whose creation-time references we didn't trace and whose
@@ -2531,12 +2545,18 @@ pub fn Heap(comptime Binding: type) type {
                 self.unlockAlloc();
                 return false;
             }
-            // Closure reached, no new allocation. Disarm the barrier (a later
-            // peer store now no-ops: its target is reachable-from-roots → already
-            // marked, or genuinely unreachable → correctly white), then sweep
-            // while still holding `alloc_lock` (so the all-list is stable).
+            // Closure reached, no new allocation. Disarm the barrier, then
+            // confirm no lagging peer appended an untraced grey cell into
+            // `barrier_buf` between the last drain and disarm.
             self.marking.store(false, .release);
             self.concurrent.store(false, .release);
+            self.lockBarrier();
+            const late_barrier = self.barrier_buf.items.len != 0;
+            self.unlockBarrier();
+            if (late_barrier) {
+                self.unlockAlloc();
+                return false;
+            }
             self.publishCollectionPhase(.full_sweep_begin);
             if (!self.sweepPhaseLocked(&v)) { // alloc_lock already held
                 self.unlockAlloc();
