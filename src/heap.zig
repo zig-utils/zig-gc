@@ -427,7 +427,6 @@ pub fn Heap(comptime Binding: type) type {
         /// Floor of the adaptive nursery threshold; see `setNurseryMinimumBytes`.
         nursery_minimum_bytes: usize = min_nursery_threshold_bytes,
         tenuring_age: u8 = default_tenuring_age,
-        nursery_enabled: bool = false,
         moving_nursery_enabled: bool = false,
         moving_minor_cycle: bool = false,
         minor_survivors: std.ArrayListUnmanaged(*Header) = .empty,
@@ -467,6 +466,9 @@ pub fn Heap(comptime Binding: type) type {
         /// paths with no GIL. The load is `.acquire` / store `.release`, which
         /// on x86_64/arm64 is a plain `mov` — the M1/M2 fast path is unchanged.
         marking: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false),
+        /// Co-located on the same read-mostly cache line as `marking` so hot
+        /// write barriers check both flags from a single cache line.
+        nursery_enabled: bool = false,
         /// Sticky for one mark attempt. Mark claims precede worklist publication,
         /// so any append failure makes the current closure incomplete; every
         /// sweep boundary checks this flag and aborts without freeing cells.
@@ -628,9 +630,26 @@ pub fn Heap(comptime Binding: type) type {
                 /// `writeBarrier` never both push the same cell.
                 pub fn mark(v: *V, cell: ?*anyopaque) void {
                     const p = cell orelse return;
-                    const h = Self.headerOf(p);
-                    if (h.magic != header_magic) std.debug.panic("GC mark of non-GC cell at 0x{x}", .{@intFromPtr(p)});
+                    v.markNonNull(p);
+                }
+
+                /// Mark a non-null strong reference without an extra null branch.
+                pub inline fn markNonNull(v: *V, cell: *anyopaque) void {
+                    const h = Self.headerOf(cell);
+                    if (h.magic != header_magic) std.debug.panic("GC mark of non-GC cell at 0x{x}", .{@intFromPtr(cell)});
                     v.markHeader(h);
+                }
+
+                /// Mark a contiguous slice of optional strong references with
+                /// lookahead prefetching to hide pointer-chase cache latency.
+                pub fn markSlice(v: *V, cells: []const ?*anyopaque) void {
+                    for (cells, 0..) |cell, i| {
+                        if (i + 2 < cells.len) {
+                            if (cells[i + 2]) |ahead|
+                                @prefetch(Self.headerOf(ahead), .{ .rw = .read, .locality = 1 });
+                        }
+                        if (cell) |p| v.markNonNull(p);
+                    }
                 }
 
                 /// Labeled edge variants let bindings retain precise provenance in
@@ -2022,8 +2041,7 @@ pub fn Heap(comptime Binding: type) type {
         /// managed payload (the embedder may store non-cell pointers) — so it is
         /// cheap and safe to call broadly. Idempotent (already-grey/black: skip).
         pub fn writeBarrier(self: *Self, cell: ?*anyopaque) void {
-            self.rememberStrongStore(null, cell);
-            self.incrementalBarrier(cell);
+            self.writeBarrierUnified(null, cell);
         }
 
         /// Owner-aware insertion barrier. In nursery mode an old `owner` is
@@ -2031,8 +2049,7 @@ pub fn Heap(comptime Binding: type) type {
         /// rescans dirty old containers. The incremental/full barrier remains
         /// identical to `writeBarrier`.
         pub fn writeBarrierFrom(self: *Self, owner: ?*anyopaque, cell: ?*anyopaque) void {
-            self.rememberStrongStore(owner, cell);
-            self.incrementalBarrier(cell);
+            self.writeBarrierUnified(owner, cell);
         }
 
         /// Fast owner-aware barrier for exact live managed payloads allocated by
@@ -2041,15 +2058,27 @@ pub fn Heap(comptime Binding: type) type {
         /// caller must provide non-null payload starts from this heap; use the
         /// tolerant barrier whenever either pointer may be external or stale.
         pub fn writeBarrierFromManaged(self: *Self, owner: *anyopaque, cell: *anyopaque) void {
-            const child = headerOf(cell);
-            std.debug.assert(child.magic == header_magic);
-            if (self.isNurseryEnabled() and headerFlagLoad(child, header_young, .acquire)) {
+            const nursery = self.isNurseryEnabled();
+            const is_marking = self.marking.load(.acquire);
+            if (!nursery and !is_marking) return;
+            if (nursery) {
+                // Check the owner's header first — the mutator just wrote to
+                // `owner` so it is hot in L1, and if `owner` is young or
+                // already carded we avoid touching a potentially cold `child`
+                // cache line when marking is inactive.
                 const parent = headerOf(owner);
                 std.debug.assert(parent.magic == header_magic);
-                if (!headerFlagLoad(parent, header_young, .acquire)) self.rememberOwner(parent);
+                if ((@atomicLoad(u8, &parent.flags, .acquire) & (header_young | header_remembered_owner)) == 0) {
+                    const child = headerOf(cell);
+                    std.debug.assert(child.magic == header_magic);
+                    if (headerFlagLoad(child, header_young, .acquire)) self.rememberOwner(parent);
+                }
             }
-            if (!self.marking.load(.acquire)) return;
-            self.incrementalBarrierHeader(child);
+            if (is_marking) {
+                const child = headerOf(cell);
+                std.debug.assert(child.magic == header_magic);
+                self.incrementalBarrierHeader(child);
+            }
         }
 
         /// Batched write barrier for bulk element/property copies into one
@@ -2116,11 +2145,13 @@ pub fn Heap(comptime Binding: type) type {
             if (!headerFlagLoad(h, header_young, .acquire)) self.rememberOwner(h);
         }
 
-        fn rememberStrongStore(self: *Self, owner: ?*anyopaque, cell: ?*anyopaque) void {
-            if (!self.isNurseryEnabled()) return;
+        fn writeBarrierUnified(self: *Self, owner: ?*anyopaque, cell: ?*anyopaque) void {
+            const nursery = self.isNurseryEnabled();
+            const is_marking = self.marking.load(.acquire);
+            if (!nursery and !is_marking) return;
             const child_ptr = cell orelse return;
             const child = self.headerForPayload(child_ptr) orelse {
-                if (debug_build) {
+                if (nursery and debug_build) {
                     if (self.bindingClassifyConservativeInterior(@intFromPtr(child_ptr))) |ownership| switch (ownership) {
                         .outside => {},
                         .owned_empty, .allocation => std.debug.panic(
@@ -2131,10 +2162,19 @@ pub fn Heap(comptime Binding: type) type {
                 }
                 return;
             };
-            if (!headerFlagLoad(child, header_young, .acquire)) return;
+            if (nursery and headerFlagLoad(child, header_young, .acquire)) {
+                self.rememberYoungChild(owner, child);
+            }
+            if (is_marking) {
+                self.incrementalBarrierHeader(child);
+            }
+        }
+
+        fn rememberYoungChild(self: *Self, owner: ?*anyopaque, child: *Header) void {
             if (owner) |owner_ptr| {
                 if (self.headerForPayload(owner_ptr)) |parent| {
-                    if (!headerFlagLoad(parent, header_young, .acquire)) self.rememberOwner(parent);
+                    if ((@atomicLoad(u8, &parent.flags, .acquire) & (header_young | header_remembered_owner)) == 0)
+                        self.rememberOwner(parent);
                     return;
                 }
             }
@@ -2160,13 +2200,6 @@ pub fn Heap(comptime Binding: type) type {
                 if (self.marking.load(.acquire)) self.noteMarkWorkFailure();
             };
             self.unlockRemember();
-        }
-
-        fn incrementalBarrier(self: *Self, cell: ?*anyopaque) void {
-            if (!self.marking.load(.acquire)) return;
-            const p = cell orelse return;
-            const h = self.headerForPayload(p) orelse return;
-            self.incrementalBarrierHeader(h);
         }
 
         fn incrementalBarrierHeader(self: *Self, h: *Header) void {
