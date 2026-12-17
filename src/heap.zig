@@ -136,6 +136,17 @@ pub fn Heap(comptime Binding: type) type {
             cells: usize = 0,
             bytes: usize = 0,
         };
+        pub const MemoryOverhead = struct {
+            header_bytes: usize,
+            mark_stack_bytes: usize,
+            weak_scratch_bytes: usize,
+            remembered_bytes: usize,
+            payload_index_bytes: usize,
+            addr_index_bytes: usize,
+            concurrent_scratch_bytes: usize,
+            shard_bytes: usize,
+            total_bytes: usize,
+        };
         pub const VerifyError = error{
             BadMagic,
             ZeroStableId,
@@ -431,6 +442,15 @@ pub fn Heap(comptime Binding: type) type {
         total_minor_moved_cells: usize = 0,
         total_minor_moved_bytes: usize = 0,
         minor_move_failures: usize = 0,
+        full_compactions: usize = 0,
+        total_compacted_cells: usize = 0,
+        total_compacted_bytes: usize = 0,
+        total_allocated_cells: usize = 0,
+        total_allocated_bytes: usize = 0,
+        total_reclaimed_cells: usize = 0,
+        total_reclaimed_bytes: usize = 0,
+        peak_live_cells: usize = 0,
+        peak_live_bytes: usize = 0,
         /// Number of mark attempts abandoned before sweep, including incomplete
         /// work publication and parallel finishes that could not stabilize. An
         /// aborted attempt frees no cells and retries from a freshly whitened graph.
@@ -438,6 +458,8 @@ pub fn Heap(comptime Binding: type) type {
         nursery_threshold_bytes: usize = default_nursery_threshold_bytes,
         /// Floor of the adaptive nursery threshold; see `setNurseryMinimumBytes`.
         nursery_minimum_bytes: usize = min_nursery_threshold_bytes,
+        /// Optional ceiling on the adaptive nursery threshold; see `setNurseryMaxBytes`.
+        nursery_max_bytes: usize = std.math.maxInt(usize),
         tenuring_age: u8 = default_tenuring_age,
         moving_nursery_enabled: bool = false,
         moving_minor_cycle: bool = false,
@@ -1037,7 +1059,16 @@ pub fn Heap(comptime Binding: type) type {
             std.debug.assert(bytes > 0);
             std.debug.assert(!self.marking.load(.acquire));
             self.nursery_minimum_bytes = bytes;
-            self.nursery_threshold_bytes = @max(self.nursery_threshold_bytes, bytes);
+            self.nursery_threshold_bytes = @min(self.nursery_max_bytes, @max(self.nursery_threshold_bytes, bytes));
+        }
+
+        /// Cap the adaptive nursery threshold so sustained high-survival bursts
+        /// cannot grow nursery residency indefinitely.
+        pub fn setNurseryMaxBytes(self: *Self, bytes: usize) void {
+            std.debug.assert(bytes > 0);
+            std.debug.assert(!self.marking.load(.acquire));
+            self.nursery_max_bytes = bytes;
+            self.nursery_threshold_bytes = @min(self.nursery_threshold_bytes, bytes);
         }
 
         /// Select how many successful minor collections a young cell must
@@ -1155,6 +1186,15 @@ pub fn Heap(comptime Binding: type) type {
             total_minor_moved_cells: usize,
             total_minor_moved_bytes: usize,
             minor_move_failures: usize,
+            full_compactions: usize,
+            total_compacted_cells: usize,
+            total_compacted_bytes: usize,
+            total_allocated_cells: usize,
+            total_allocated_bytes: usize,
+            total_reclaimed_cells: usize,
+            total_reclaimed_bytes: usize,
+            peak_live_cells: usize,
+            peak_live_bytes: usize,
             aborted_collections: usize,
         };
 
@@ -1317,6 +1357,194 @@ pub fn Heap(comptime Binding: type) type {
             if (live_target_entries != seen_remembered_targets) return error.RememberedCountMismatch;
         }
 
+        /// Estimate current memory consumed by GC headers and internal
+        /// collector scratch structures (excluding user payload bytes).
+        pub fn memoryOverhead(self: *Self) MemoryOverhead {
+            if (self.syncAllocMetadata()) self.lockAlloc();
+            defer if (self.syncAllocMetadata()) self.unlockAlloc();
+            const reopen_shards = self.closeAndFoldPublicationShards();
+            defer if (reopen_shards and !self.marking.load(.acquire)) self.reopenShardedPublication();
+
+            const header_bytes = self.live_cells *| header_stride;
+            const mark_stack_bytes = self.mark_stack.capacity *| @sizeOf(*Header);
+            self.lockWeak();
+            const weak_scratch_bytes = (self.weak_slots.capacity *| @sizeOf(*?*anyopaque)) +|
+                (self.weak_atomic_slots.capacity *| @sizeOf(*std.atomic.Value(?*anyopaque))) +|
+                (self.weak_containers.capacity *| @sizeOf(*Header));
+            self.unlockWeak();
+            self.lockRemember();
+            const remembered_bytes = (self.remembered_owners.capacity *| @sizeOf(*Header)) +|
+                (self.remembered_targets.capacity *| @sizeOf(*Header));
+            self.unlockRemember();
+            // AutoHashMap stores 1 metadata byte + key per capacity slot.
+            const payload_index_bytes = @as(usize, self.payload_index.capacity()) *| (@sizeOf(usize) + 1);
+            const addr_index_bytes = self.addr_index.capacity *| @sizeOf(AddrEntry);
+            const concurrent_scratch_bytes = (self.barrier_buf.capacity +|
+                self.born_concurrent.capacity +|
+                self.deferred_trace.capacity +|
+                self.minor_survivors.capacity) *| @sizeOf(*Header);
+            const shard_bytes = @sizeOf(@TypeOf(self.publication_shards));
+            const total_bytes = header_bytes +| mark_stack_bytes +| weak_scratch_bytes +|
+                remembered_bytes +| payload_index_bytes +| addr_index_bytes +|
+                concurrent_scratch_bytes +| shard_bytes;
+            return .{
+                .header_bytes = header_bytes,
+                .mark_stack_bytes = mark_stack_bytes,
+                .weak_scratch_bytes = weak_scratch_bytes,
+                .remembered_bytes = remembered_bytes,
+                .payload_index_bytes = payload_index_bytes,
+                .addr_index_bytes = addr_index_bytes,
+                .concurrent_scratch_bytes = concurrent_scratch_bytes,
+                .shard_bytes = shard_bytes,
+                .total_bytes = total_bytes,
+            };
+        }
+
+        /// Quiescent leak-debugging helper: run a BFS from `Binding.traceRoots`
+        /// through strong `Binding.trace` edges and return the shortest chain
+        /// of `CellEntry` values keeping `target` alive (`[root, ..., target]`).
+        /// Returns `null` if `target` is unmanaged or unreachable from roots.
+        /// Caller owns the returned slice and must free it with `allocator`.
+        pub fn findRetainingPath(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            target: *anyopaque,
+        ) !?[]CellEntry {
+            std.debug.assert(!self.marking.load(.acquire));
+            self.finishSweeping();
+            const target_header = self.headerForPayload(target) orelse return null;
+
+            const BfsState = struct {
+                heap: *Self,
+                allocator: std.mem.Allocator,
+                queue: std.ArrayListUnmanaged(*Header) = .empty,
+                parents: std.AutoHashMapUnmanaged(*Header, ?*Header) = .empty,
+                current_parent: ?*Header = null,
+                target: *Header,
+                found: bool = false,
+                err: ?error{OutOfMemory} = null,
+
+                fn visit(st: *@This(), h: *Header) void {
+                    if (st.found or st.err != null) return;
+                    if (st.parents.contains(h)) return;
+                    st.parents.put(st.allocator, h, st.current_parent) catch |e| {
+                        st.err = e;
+                        return;
+                    };
+                    if (h == st.target) {
+                        st.found = true;
+                        return;
+                    }
+                    st.queue.append(st.allocator, h) catch |e| {
+                        st.err = e;
+                        return;
+                    };
+                }
+            };
+
+            const PathVisitor = struct {
+                const PV = @This();
+                state: *BfsState,
+                heap: *Self,
+                oom: bool = false,
+                young_edge: bool = false,
+
+                pub fn mark(pv: *PV, cell: ?*anyopaque) void {
+                    const p = cell orelse return;
+                    pv.markNonNull(p);
+                }
+                pub fn markNonNull(pv: *PV, cell: *anyopaque) void {
+                    const h = Self.headerOf(cell);
+                    if (h.magic != header_magic) return;
+                    pv.state.visit(h);
+                }
+                pub fn markSlice(pv: *PV, cells: []const ?*anyopaque) void {
+                    for (cells) |c| pv.mark(c);
+                }
+                pub fn markProperty(pv: *PV, _: []const u8, cell: ?*anyopaque) void {
+                    pv.mark(cell);
+                }
+                pub fn markIndex(pv: *PV, _: usize, cell: ?*anyopaque) void {
+                    pv.mark(cell);
+                }
+                pub fn markVariable(pv: *PV, _: []const u8, cell: ?*anyopaque) void {
+                    pv.mark(cell);
+                }
+                pub fn markInternal(pv: *PV, _: []const u8, cell: ?*anyopaque) void {
+                    pv.mark(cell);
+                }
+                pub fn isManaged(pv: *PV, cell: ?*anyopaque) bool {
+                    const p = cell orelse return false;
+                    return pv.heap.headerForPayload(p) != null;
+                }
+                pub fn isMarked(pv: *PV, cell: ?*anyopaque) bool {
+                    const p = cell orelse return false;
+                    const h = pv.heap.headerForPayload(p) orelse return false;
+                    return pv.state.parents.contains(h);
+                }
+                pub fn markConservativeWord(pv: *PV, word: usize) void {
+                    const h = pv.heap.headerForInteriorAddress(word) orelse return;
+                    pv.state.visit(h);
+                }
+                pub fn markConservativeWords(pv: *PV, start: [*]const usize, words: usize) void {
+                    for (0..words) |i| pv.markConservativeWord(start[i]);
+                }
+                pub fn minorTraceEpoch(_: *PV) u64 {
+                    return 0;
+                }
+                pub fn concurrent(_: *PV) bool {
+                    return false;
+                }
+                pub fn deferToFinish(_: *PV, _: *anyopaque) void {}
+                pub fn markWeak(_: *PV, _: *?*anyopaque) void {}
+                pub fn markWeakAtomic(_: *PV, _: *std.atomic.Value(?*anyopaque)) void {}
+            };
+
+            var state = BfsState{
+                .heap = self,
+                .allocator = allocator,
+                .target = target_header,
+            };
+            defer state.queue.deinit(allocator);
+            defer state.parents.deinit(allocator);
+
+            var pv = PathVisitor{ .state = &state, .heap = self };
+            self.addr_index_built = false;
+            Binding.traceRoots(self.ctx, &pv);
+            if (state.err) |e| return e;
+
+            var qhead: usize = 0;
+            while (!state.found and qhead < state.queue.items.len) : (qhead += 1) {
+                const cur = state.queue.items[qhead];
+                state.current_parent = cur;
+                if (!isLeafKind(cur.kind)) Binding.trace(payloadOf(cur), cur.kind, &pv);
+                if (state.err) |e| return e;
+            }
+            if (!state.found) return null;
+
+            var len: usize = 0;
+            var walk: ?*Header = target_header;
+            while (walk) |h| : (walk = state.parents.get(h).?) len += 1;
+
+            const result = try allocator.alloc(CellEntry, len);
+            var idx = len;
+            walk = target_header;
+            while (walk) |h| : (walk = state.parents.get(h).?) {
+                idx -= 1;
+                result[idx] = .{
+                    .payload = payloadOf(h),
+                    .metadata = .{
+                        .id = h.stable_id,
+                        .kind = h.kind,
+                        .size = headerPayloadSize(h),
+                    },
+                    .young = headerFlagLoad(h, header_young, .acquire),
+                    .age = h.age,
+                };
+            }
+            return result;
+        }
+
         pub fn accounting(self: *Self) Accounting {
             if (self.syncAllocMetadata()) self.lockAlloc();
             defer if (self.syncAllocMetadata()) self.unlockAlloc();
@@ -1350,6 +1578,15 @@ pub fn Heap(comptime Binding: type) type {
                 .total_minor_moved_cells = self.total_minor_moved_cells,
                 .total_minor_moved_bytes = self.total_minor_moved_bytes,
                 .minor_move_failures = self.minor_move_failures,
+                .full_compactions = self.full_compactions,
+                .total_compacted_cells = self.total_compacted_cells,
+                .total_compacted_bytes = self.total_compacted_bytes,
+                .total_allocated_cells = self.total_allocated_cells,
+                .total_allocated_bytes = self.total_allocated_bytes,
+                .total_reclaimed_cells = self.total_reclaimed_cells,
+                .total_reclaimed_bytes = self.total_reclaimed_bytes,
+                .peak_live_cells = self.peak_live_cells,
+                .peak_live_bytes = self.peak_live_bytes,
                 .aborted_collections = self.aborted_collections,
             };
         }
@@ -1399,15 +1636,16 @@ pub fn Heap(comptime Binding: type) type {
         }
 
         pub fn nextNurseryThreshold(self: *Self, young_bytes: usize, survivor_bytes: usize) usize {
-            const survivor_target = @max(self.nursery_minimum_bytes, doubledBytes(survivor_bytes));
-            const decay_floor = @max(self.nursery_minimum_bytes, self.nursery_threshold_bytes / 2);
-            const adaptive = @max(survivor_target, decay_floor);
+            const floor_min = @min(self.nursery_minimum_bytes, self.nursery_max_bytes);
+            const survivor_target = @max(floor_min, doubledBytes(survivor_bytes));
+            const decay_floor = @max(floor_min, self.nursery_threshold_bytes / 2);
+            const adaptive = @min(self.nursery_max_bytes, @max(survivor_target, decay_floor));
             // Decay remains gradual, but growth should not jump past the young
             // batch that was just measured. Otherwise high-survival bursts can
             // skip the next quiescent minor and carry a whole dead batch until a
             // later boundary.
             if (adaptive <= self.nursery_threshold_bytes or young_bytes == 0) return adaptive;
-            const observed_cap = @max(self.nursery_threshold_bytes, @max(self.nursery_minimum_bytes, young_bytes));
+            const observed_cap = @min(self.nursery_max_bytes, @max(self.nursery_threshold_bytes, @max(floor_min, young_bytes)));
             return @min(adaptive, observed_cap);
         }
 
@@ -1555,6 +1793,15 @@ pub fn Heap(comptime Binding: type) type {
         /// and fold every shard exactly once. Sequentially consistent gate/
         /// active handshakes close the "collector saw idle while publisher saw
         /// open" race without any heap-wide publisher RMW.
+        inline fn noteAllocationAccounting(self: *Self, cells: usize, bytes: usize) void {
+            self.live_cells += cells;
+            self.bytes_live += bytes;
+            self.total_allocated_cells +|= cells;
+            self.total_allocated_bytes +|= bytes;
+            if (self.live_cells > self.peak_live_cells) self.peak_live_cells = self.live_cells;
+            if (self.bytes_live > self.peak_live_bytes) self.peak_live_bytes = self.bytes_live;
+        }
+
         fn closeAndFoldPublicationShards(self: *Self) bool {
             if (comptime publication_shard_count == 0) return false;
             if (!self.bindingEnumeratesOwnedCells()) return false;
@@ -1576,8 +1823,7 @@ pub fn Heap(comptime Binding: type) type {
                     shard.young_head = null;
                     shard.young_tail = null;
                 }
-                self.live_cells += cells;
-                self.bytes_live += bytes;
+                self.noteAllocationAccounting(cells, bytes);
                 if (self.isNurseryEnabled()) {
                     self.young_cells += cells;
                     self.young_bytes += bytes;
@@ -1833,8 +2079,7 @@ pub fn Heap(comptime Binding: type) type {
                 self.all = h;
             }
             self.indexPayloadLocked(h);
-            self.live_cells += 1;
-            self.bytes_live += total;
+            self.noteAllocationAccounting(1, total);
             if (nursery) {
                 self.young_cells += 1;
                 self.young_bytes += total;
@@ -2046,8 +2291,7 @@ pub fn Heap(comptime Binding: type) type {
                         self.payload_index.ensureUnusedCapacity(self.backing, n) catch {};
                     for (out) |payload| self.indexPayloadLocked(headerOf(payload));
                 }
-                self.live_cells += out.len;
-                self.bytes_live += total * out.len;
+                self.noteAllocationAccounting(out.len, total * out.len);
                 if (nursery_snapshot) {
                     self.young_cells += out.len;
                     self.young_bytes += total * out.len;
@@ -2674,6 +2918,8 @@ pub fn Heap(comptime Binding: type) type {
             std.debug.assert(self.bytes_live >= reclaimed_bytes);
             self.live_cells -= reclaimed_cells;
             self.bytes_live -= reclaimed_bytes;
+            self.total_reclaimed_cells +|= reclaimed_cells;
+            self.total_reclaimed_bytes +|= reclaimed_bytes;
             self.promoted_cells += promoted_cells;
             self.promoted_bytes += promoted_bytes;
 
@@ -2986,7 +3232,13 @@ pub fn Heap(comptime Binding: type) type {
         };
 
         fn compactLiveCells(self: *Self) CompactionResult {
-            return self.compactSelectedCells(.binding);
+            const result = self.compactSelectedCells(.binding);
+            if (result.status == .compacted) {
+                self.full_compactions += 1;
+                self.total_compacted_cells +|= result.moved_cells;
+                self.total_compacted_bytes +|= result.moved_bytes;
+            }
+            return result;
         }
 
         fn repairHeaderList(head: *?*Header, visitor: *const RelocationVisitorType) void {
@@ -4093,6 +4345,8 @@ pub fn Heap(comptime Binding: type) type {
             std.debug.assert(self.bytes_live >= cycle_reclaimed_bytes);
             self.live_cells -= cycle_reclaimed_cells;
             self.bytes_live -= cycle_reclaimed_bytes;
+            self.total_reclaimed_cells +|= cycle_reclaimed_cells;
+            self.total_reclaimed_bytes +|= cycle_reclaimed_bytes;
             if (self.live_cells == 0) self.payload_index_complete = true;
             // Every collection kind traverses the complete young prefix. A
             // minor retains sub-threshold survivors in that prefix; a full
