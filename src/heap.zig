@@ -17,6 +17,7 @@
 //! Optional hooks:
 //!   fn hasWeakWork(ctx: *B) bool;
 //!   fn isWeakContainer(kind: Kind) bool;
+//!   fn isLeafKind(kind: Kind) bool;
 //!   fn freeCellStorageBatch(ctx: *B, total: usize, allocations: []*anyopaque) void;
 //!   fn allocateCellBatch(ctx: *B, total: usize, out: []*anyopaque) usize;
 //!   fn recoverAllocationFailure(ctx: *B) bool;
@@ -685,19 +686,19 @@ pub fn Heap(comptime Binding: type) type {
                             if ((flags & header_marked) != 0) return;
                             h.flags = flags | header_marked;
                             v.heap.marked_count += 1;
-                            v.pushMarkStack(h);
+                            if (!isLeafKind(h.kind)) v.pushMarkStack(h);
                         },
                         .full_stw => {
                             const flags = h.flags;
                             if ((flags & header_marked) != 0) return;
                             h.flags = flags | header_marked;
                             v.heap.marked_count += 1;
-                            v.pushMarkStack(h);
+                            if (!isLeafKind(h.kind)) v.pushMarkStack(h);
                         },
                         .full_concurrent => {
                             if (!headerFlagSetIfClear(h, header_marked, .acq_rel)) return;
                             _ = @atomicRmw(usize, &v.heap.marked_count, .Add, 1, .monotonic);
-                            v.pushMarkStack(h);
+                            if (!isLeafKind(h.kind)) v.pushMarkStack(h);
                         },
                         .dynamic => {
                             if (v.heap.collection_kind == .minor) {
@@ -705,7 +706,7 @@ pub fn Heap(comptime Binding: type) type {
                                 if (h.age +| 1 < v.heap.tenuring_age) v.young_edge = true;
                             }
                             if (!v.heap.claimMark(h)) return; // already grey/black
-                            v.pushMarkStack(h);
+                            if (!isLeafKind(h.kind)) v.pushMarkStack(h);
                         },
                     }
                 }
@@ -1758,20 +1759,17 @@ pub fn Heap(comptime Binding: type) type {
             if (born_grey) {
                 if (self.concurrent.load(.acquire)) {
                     // Allocated on the mutator thread during a concurrent mark.
-                    // Born marked (survives this cycle), but DON'T hand it to the
-                    // marker yet — the caller is still initializing this payload,
-                    // so the marker must not trace it concurrently. Defer it to
-                    // `finishConcurrentMark` (world stopped, payload complete).
+                    // Born marked (survives this cycle). Leaf kinds have no
+                    // outgoing edges so they are born black immediately without
+                    // deferring to finish.
                     _ = @atomicRmw(usize, &self.marked_count, .Add, 1, .monotonic);
-                    self.born_concurrent.append(self.aux, h) catch self.noteMarkWorkFailure();
+                    if (!isLeafKind(kind))
+                        self.born_concurrent.append(self.aux, h) catch self.noteMarkWorkFailure();
                 } else {
-                    // A parallel mutator can observe a stale `marking=true`
-                    // just after abort/finish cleared `concurrent`. The cell is
-                    // born marked but no collection is active enough to consume
-                    // it; do not touch the marker-private stack from this thread.
                     if (!self.parallel) {
                         self.marked_count += 1;
-                        self.mark_stack.append(self.aux, h) catch self.noteMarkWorkFailure();
+                        if (!isLeafKind(kind))
+                            self.mark_stack.append(self.aux, h) catch self.noteMarkWorkFailure();
                     }
                 }
             }
@@ -2173,6 +2171,9 @@ pub fn Heap(comptime Binding: type) type {
 
         fn incrementalBarrierHeader(self: *Self, h: *Header) void {
             if (!self.claimMark(h)) return;
+            // Leaf cells have no outgoing pointers: shading their mark bit
+            // completes blackening with zero lock or mark-stack traffic.
+            if (isLeafKind(h.kind)) return;
             if (self.concurrent.load(.acquire)) {
                 // Hand the greyed cell to the marker thread (it owns mark_stack).
                 self.lockBarrier();
@@ -2595,6 +2596,7 @@ pub fn Heap(comptime Binding: type) type {
             // destination; pinned cells remain at their original address.
             var rewrite_cells = self.cellIterator();
             while (rewrite_cells.next()) |old_header| {
+                if (isLeafKind(old_header.kind)) continue;
                 const current_payload = visitor.resolve(payloadOf(old_header));
                 Binding.relocateCell(self.ctx, current_payload, old_header.kind, &visitor);
             }
@@ -2636,8 +2638,10 @@ pub fn Heap(comptime Binding: type) type {
                 // trap on any stale old payload retained by the embedder.
                 Binding.verifyRelocationRoots(self.ctx, &visitor);
                 var verify_cells = self.cellIterator();
-                while (verify_cells.next()) |header|
+                while (verify_cells.next()) |header| {
+                    if (isLeafKind(header.kind)) continue;
                     Binding.verifyRelocationCell(self.ctx, payloadOf(header), header.kind, &visitor);
+                }
             }
             self.lockWeak();
             self.weak_slots.clearRetainingCapacity();
@@ -2838,6 +2842,11 @@ pub fn Heap(comptime Binding: type) type {
 
         inline fn traceOldOnMinorKind(kind: Kind) bool {
             if (@hasDecl(Binding, "traceOldOnMinor")) return Binding.traceOldOnMinor(kind);
+            return false;
+        }
+
+        inline fn isLeafKind(kind: Kind) bool {
+            if (comptime @hasDecl(Binding, "isLeafKind")) return Binding.isLeafKind(kind);
             return false;
         }
 
@@ -3474,7 +3483,8 @@ pub fn Heap(comptime Binding: type) type {
                             // A promoted cell needs a card only while it still
                             // refers to a cell this cycle kept young, or when the
                             // binding cannot barrier its kind.
-                            if (minor and (young_edge or traceOldOnMinorKind(h.kind))) self.rememberOwner(h);
+                            if (minor and !isLeafKind(h.kind) and (young_edge or traceOldOnMinorKind(h.kind)))
+                                self.rememberOwner(h);
                             cycle_promoted_cells += 1;
                             cycle_promoted_bytes += total;
                         } else {
