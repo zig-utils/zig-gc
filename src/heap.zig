@@ -251,28 +251,70 @@ var global_weak_lock: WeakLock = .{};
 pub fn Heap(comptime Binding: type) type {
     return struct {
         const Self = @This();
+        comptime {
+            if (!@hasDecl(Binding, "Kind"))
+                @compileError("zig-gc binding must declare `pub const Kind = enum { ... };`");
+            if (@typeInfo(Binding.Kind) != .@"enum")
+                @compileError("zig-gc binding `Kind` must be an enum");
+            if (!@hasDecl(Binding, "traceRoots"))
+                @compileError("zig-gc binding must declare `fn traceRoots(ctx: *Binding, v: anytype) void`");
+            if (!@hasDecl(Binding, "trace"))
+                @compileError("zig-gc binding must declare `fn trace(cell: *anyopaque, kind: Kind, v: anytype) void`");
+            if (!@hasDecl(Binding, "finalize"))
+                @compileError("zig-gc binding must declare `fn finalize(ctx: *Binding, cell: *anyopaque, kind: Kind) void`");
+        }
         pub const Kind = Binding.Kind;
         pub const CellMetadata = struct {
             id: StableCellId,
             kind: Kind,
             size: usize,
         };
+        pub const CellEntry = struct {
+            payload: *anyopaque,
+            metadata: CellMetadata,
+            young: bool,
+            age: u8,
+        };
+        pub const KindStats = struct {
+            cells: usize = 0,
+            bytes: usize = 0,
+        };
+        pub const VerifyError = error{
+            BadMagic,
+            ZeroStableId,
+            LiveCellCountMismatch,
+            LiveBytesMismatch,
+            YoungCellCountMismatch,
+            YoungBytesMismatch,
+            YoungAfterOldInList,
+            MissingFromPayloadIndex,
+            InvalidRememberedOwner,
+            InvalidRememberedTarget,
+            RememberedFlagMismatch,
+        };
         pub const RelocationRecordType = RelocationRecord(Kind);
         pub const RelocationVisitorType = RelocationVisitor(Kind);
         const has_owned_cell_iterator = @hasDecl(Binding, "ownedCellIterator");
-        const supports_relocation = @hasDecl(Binding, "canRelocate") and
-            @hasDecl(Binding, "relocateRoots") and
-            @hasDecl(Binding, "relocateCell");
+        const relocation_graph_hooks = @as(u2, @intFromBool(@hasDecl(Binding, "canRelocate"))) +
+            @as(u2, @intFromBool(@hasDecl(Binding, "relocateRoots"))) +
+            @as(u2, @intFromBool(@hasDecl(Binding, "relocateCell")));
+        const supports_relocation = relocation_graph_hooks == 3;
         const relocation_verify_hooks = @as(u2, @intFromBool(@hasDecl(Binding, "verifyRelocationRoots"))) +
             @as(u2, @intFromBool(@hasDecl(Binding, "verifyRelocationCell")));
         const custom_relocation_storage_hooks = @as(u2, @intFromBool(@hasDecl(Binding, "reserveRelocationCell"))) +
             @as(u2, @intFromBool(@hasDecl(Binding, "releaseRelocationReservation"))) +
             @as(u2, @intFromBool(@hasDecl(Binding, "commitRelocationCell")));
         comptime {
+            if (relocation_graph_hooks != 0 and relocation_graph_hooks != 3)
+                @compileError("relocation hooks must be supplied as canRelocate/relocateRoots/relocateCell trio");
+            if (@hasDecl(Binding, "canRelocateYoung") and !supports_relocation)
+                @compileError("canRelocateYoung requires canRelocate/relocateRoots/relocateCell");
             if (custom_relocation_storage_hooks != 0 and custom_relocation_storage_hooks != 3)
                 @compileError("relocation storage hooks must be supplied as reserve/release/commit trio");
             if (relocation_verify_hooks != 0 and relocation_verify_hooks != 2)
                 @compileError("relocation verification hooks must be supplied as roots/cell pair");
+            if (has_owned_cell_iterator and !@hasDecl(Binding, "allCellsUseOwnedStorage"))
+                @compileError("ownedCellIterator requires allCellsUseOwnedStorage");
         }
         const OwnedCellIterator = if (has_owned_cell_iterator)
             @typeInfo(@TypeOf(Binding.ownedCellIterator)).@"fn".return_type.?
@@ -817,6 +859,7 @@ pub fn Heap(comptime Binding: type) type {
                 pub fn isMarked(v: *V, cell: ?*anyopaque) bool {
                     const p = cell orelse return false;
                     const h = Self.headerOf(p);
+                    std.debug.assert(h.magic == header_magic);
                     if (v.isMinor()) {
                         const raw = @atomicLoad(u8, &h.flags, .monotonic);
                         if ((raw & header_young) == 0) return true;
@@ -949,6 +992,18 @@ pub fn Heap(comptime Binding: type) type {
         /// `mark_stack`/`barrier_buf` must be freed with the same allocator they
         /// were grown with. A no-op conceptually for M1/M2 (leave it as `backing`).
         pub fn setAuxAllocator(self: *Self, aux: std.mem.Allocator) void {
+            std.debug.assert(!self.marking.load(.acquire));
+            std.debug.assert(self.mark_stack.capacity == 0);
+            std.debug.assert(self.weak_slots.capacity == 0);
+            std.debug.assert(self.weak_atomic_slots.capacity == 0);
+            std.debug.assert(self.weak_containers.capacity == 0);
+            std.debug.assert(self.minor_survivors.capacity == 0);
+            std.debug.assert(self.barrier_buf.capacity == 0);
+            std.debug.assert(self.born_concurrent.capacity == 0);
+            std.debug.assert(self.deferred_trace.capacity == 0);
+            std.debug.assert(self.remembered_owners.capacity == 0);
+            std.debug.assert(self.remembered_targets.capacity == 0);
+            std.debug.assert(self.addr_index.capacity == 0);
             self.aux = aux;
         }
 
@@ -975,6 +1030,7 @@ pub fn Heap(comptime Binding: type) type {
         }
 
         pub fn setParallel(self: *Self, parallel: bool) void {
+            std.debug.assert(!self.marking.load(.acquire));
             self.parallel = parallel;
         }
 
@@ -982,6 +1038,7 @@ pub fn Heap(comptime Binding: type) type {
         /// thread. Use this for concurrent marking without enabling the
         /// multi-mutator `parallel` collector protocol.
         pub fn setConcurrentMarkerMetadata(self: *Self, enabled: bool) void {
+            std.debug.assert(!self.marking.load(.acquire));
             self.concurrent_marker_metadata = enabled;
         }
 
@@ -1167,6 +1224,122 @@ pub fn Heap(comptime Binding: type) type {
             moved_cells: usize = 0,
             moved_bytes: usize = 0,
         };
+
+        /// Invoke `callback` for every currently live cell at a quiescent
+        /// boundary (heap snapshots, leak debugging, diagnostics). Folds
+        /// sharded publication deltas first and respects `ownedCellIterator`.
+        pub fn forEachCell(
+            self: *Self,
+            context: anytype,
+            comptime callback: fn (@TypeOf(context), CellEntry) void,
+        ) void {
+            if (self.syncAllocMetadata()) self.lockAlloc();
+            defer if (self.syncAllocMetadata()) self.unlockAlloc();
+            const reopen_shards = self.closeAndFoldPublicationShards();
+            defer if (reopen_shards and !self.marking.load(.acquire)) self.reopenShardedPublication();
+            var it = self.cellIterator();
+            while (it.next()) |h| {
+                callback(context, .{
+                    .payload = payloadOf(h),
+                    .metadata = .{
+                        .id = h.stable_id,
+                        .kind = h.kind,
+                        .size = headerPayloadSize(h),
+                    },
+                    .young = headerFlagLoad(h, header_young, .acquire),
+                    .age = h.age,
+                });
+            }
+        }
+
+        /// Return live cell and byte totals broken down by `Binding.Kind`.
+        /// Call at a quiescent boundary.
+        pub fn statsByKind(self: *Self) std.EnumArray(Kind, KindStats) {
+            var stats = std.EnumArray(Kind, KindStats).initFill(.{});
+            if (self.syncAllocMetadata()) self.lockAlloc();
+            defer if (self.syncAllocMetadata()) self.unlockAlloc();
+            const reopen_shards = self.closeAndFoldPublicationShards();
+            defer if (reopen_shards and !self.marking.load(.acquire)) self.reopenShardedPublication();
+            var it = self.cellIterator();
+            while (it.next()) |h| {
+                const entry = stats.getPtr(h.kind);
+                entry.cells += 1;
+                entry.bytes += header_stride + headerPayloadSize(h);
+            }
+            return stats;
+        }
+
+        /// Audit internal heap invariants at a quiescent boundary: header
+        /// magics, non-zero stable IDs, live/young cell and byte counters,
+        /// intrusive young-before-old prefix ordering, `payload_index`
+        /// completeness, and remembered-set flag consistency.
+        pub fn verifyHeap(self: *Self) VerifyError!void {
+            std.debug.assert(!self.marking.load(.acquire));
+            if (self.syncAllocMetadata()) self.lockAlloc();
+            defer if (self.syncAllocMetadata()) self.unlockAlloc();
+            const reopen_shards = self.closeAndFoldPublicationShards();
+            defer if (reopen_shards) self.reopenShardedPublication();
+
+            const owned_enumeration = self.bindingEnumeratesOwnedCells();
+            var seen_cells: usize = 0;
+            var seen_bytes: usize = 0;
+            var seen_young_cells: usize = 0;
+            var seen_young_bytes: usize = 0;
+            var seen_old = false;
+            var it = self.cellIterator();
+            while (it.next()) |h| {
+                if (h.magic != header_magic) return error.BadMagic;
+                if (@backingInt(h.stable_id) == 0) return error.ZeroStableId;
+                const total = header_stride + headerPayloadSize(h);
+                seen_cells += 1;
+                seen_bytes += total;
+                const young = headerFlagLoad(h, header_young, .acquire);
+                if (young) {
+                    if (!owned_enumeration and seen_old) return error.YoungAfterOldInList;
+                    seen_young_cells += 1;
+                    seen_young_bytes += total;
+                } else {
+                    seen_old = true;
+                }
+                if (self.payload_index_enabled and self.payload_index_complete and
+                    !self.bindingUsesOwnedCellStorage(total))
+                {
+                    if (!self.payload_index.contains(payloadKey(payloadOf(h))))
+                        return error.MissingFromPayloadIndex;
+                }
+            }
+            if (seen_cells != self.live_cells) return error.LiveCellCountMismatch;
+            if (seen_bytes != self.bytes_live) return error.LiveBytesMismatch;
+            if (seen_young_cells != self.young_cells) return error.YoungCellCountMismatch;
+            if (seen_young_bytes != self.young_bytes) return error.YoungBytesMismatch;
+
+            if (owned_enumeration) {
+                var young_walk_cells: usize = 0;
+                var young_walk_bytes: usize = 0;
+                var cursor = self.young_all;
+                while (cursor) |h| : (cursor = h.next) {
+                    if (h.magic != header_magic) return error.BadMagic;
+                    if (!headerFlagLoad(h, header_young, .acquire)) return error.YoungAfterOldInList;
+                    young_walk_cells += 1;
+                    young_walk_bytes += header_stride + headerPayloadSize(h);
+                }
+                if (young_walk_cells != self.young_cells) return error.YoungCellCountMismatch;
+                if (young_walk_bytes != self.young_bytes) return error.YoungBytesMismatch;
+            }
+
+            self.lockRemember();
+            defer self.unlockRemember();
+            for (self.remembered_owners.items) |h| {
+                if (h.magic != header_magic) return error.InvalidRememberedOwner;
+                if (!headerFlagLoad(h, header_remembered_owner, .acquire))
+                    return error.RememberedFlagMismatch;
+            }
+            for (self.remembered_targets.items) |h| {
+                if (h.magic != header_magic) return error.InvalidRememberedTarget;
+                if (!headerFlagLoad(h, header_remembered_target, .acquire))
+                    return error.RememberedFlagMismatch;
+            }
+        }
 
         pub fn accounting(self: *Self) Accounting {
             if (self.syncAllocMetadata()) self.lockAlloc();
