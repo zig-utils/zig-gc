@@ -13,15 +13,42 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  fmt:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0-dev.956+2dca73595
-      - name: Unit tests
-        run: zig build test
+          version: 0.17.0-dev.1441+d5181a9c9
+      - name: Check formatting
+        run: zig build fmt
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        optimize: [Debug, ReleaseSafe, ReleaseFast]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0-dev.1441+d5181a9c9
+      - name: Unit tests (${{ matrix.optimize }})
+        run: zig build test -Doptimize=${{ matrix.optimize }}
+
+  non-libc-and-32bit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0-dev.1441+d5181a9c9
+      - name: Non-libc Linux unit tests
+        run: zig build test -Dlink-libc=false
+      - name: Cross-compile 32-bit target check
+        run: zig build build-tests -Dtarget=x86-linux-musl
 
   tsan:
     runs-on: ubuntu-latest
@@ -29,13 +56,15 @@ jobs:
       - uses: actions/checkout@v6
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0-dev.956+2dca73595
-      - name: ThreadSanitizer
+          version: 0.17.0-dev.1441+d5181a9c9
+      - name: Build TSan test binary
+        run: zig build build-tests -Dtsan=true
+      - name: ThreadSanitizer (20 runs)
         env:
           TSAN_OPTIONS: halt_on_error=1
         run: |
           for i in $(seq 1 20); do
             echo "=== zig-gc TSan iter $i ==="
-            zig build test -Dtsan=true
+            ./zig-out/bin/test
           done
           echo "no TSan race in 20 iterations"
