@@ -415,6 +415,7 @@ pub fn Heap(comptime Binding: type) type {
         /// return in O(1) without walking the entire heap under `alloc_lock`.
         payload_index_complete: bool = true,
         payload_index_enabled: bool = true,
+        auto_trim_scratch: bool = true,
         /// Large owned batches may publish through one stable per-thread shard
         /// without acquiring or modifying a heap-wide word. Collectors close
         /// this read-mostly gate and drain active publishers before folding the
@@ -1088,6 +1089,15 @@ pub fn Heap(comptime Binding: type) type {
         pub fn setMarkOverflowRecoveryEnabled(self: *Self, enabled: bool) void {
             std.debug.assert(!self.marking.load(.acquire));
             self.mark_overflow_recovery = enabled;
+        }
+
+        /// Control whether sweep automatically shrinks oversized collector
+        /// scratch buffers on completion (default `true`). Latency-sensitive
+        /// embedders using incremental `sweepStep` can disable auto-trimming
+        /// and invoke `trimCollectorScratch()` manually during idle frames.
+        pub fn setAutoTrimScratch(self: *Self, enabled: bool) void {
+            std.debug.assert(!self.marking.load(.acquire));
+            self.auto_trim_scratch = enabled;
         }
 
         pub fn setPayloadIndexEnabled(self: *Self, enabled: bool) void {
@@ -3457,7 +3467,7 @@ pub fn Heap(comptime Binding: type) type {
             self.young_marks_clear = true;
             self.all_marks_clear = true;
             self.nursery_force_full.store(false, .release);
-            self.trimCollectorScratch();
+            if (self.auto_trim_scratch) self.trimCollectorScratch();
             self.publishCollectionPhase(.full_sweep_end);
             self.reopenShardedPublication();
             self.runAfterSweep();
@@ -5258,7 +5268,7 @@ pub fn Heap(comptime Binding: type) type {
                 self.all_marks_clear = false;
             }
             self.nursery_force_full.store(false, .release);
-            self.trimCollectorScratch();
+            if (self.auto_trim_scratch) self.trimCollectorScratch();
             return true;
         }
 
@@ -5346,16 +5356,17 @@ pub fn Heap(comptime Binding: type) type {
             {
                 self.payload_index.clearAndFree(self.backing);
             }
-            self.lockWeak();
+            const need_sync = self.syncAllocMetadata();
+            if (need_sync) self.lockWeak();
             self.weak_slots.clearRetainingCapacity();
             self.weak_atomic_slots.clearRetainingCapacity();
             self.trimEmptyScratchList(*?*anyopaque, &self.weak_slots);
             self.trimEmptyScratchList(*std.atomic.Value(?*anyopaque), &self.weak_atomic_slots);
-            self.unlockWeak();
-            self.lockRemember();
+            if (need_sync) self.unlockWeak();
+            if (need_sync) self.lockRemember();
             self.trimEmptyScratchList(*Header, &self.remembered_owners);
             self.trimEmptyScratchList(*Header, &self.remembered_targets);
-            self.unlockRemember();
+            if (need_sync) self.unlockRemember();
             self.trimEmptyScratchList(*Header, &self.barrier_buf);
             self.trimEmptyScratchList(*Header, &self.born_concurrent);
             self.trimEmptyScratchList(*Header, &self.deferred_trace);
