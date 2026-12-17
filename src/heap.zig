@@ -2373,7 +2373,10 @@ pub fn Heap(comptime Binding: type) type {
             if (owned_enumeration) {
                 if (nursery) self.young_all = h;
             } else {
-                if (self.sweeping and self.all == null) self.sweep_new_tail = h;
+                if (self.sweeping) {
+                    @branchHint(.unlikely);
+                    if (self.all == null) self.sweep_new_tail = h;
+                }
                 self.all = h;
             }
             self.indexPayloadLocked(h);
@@ -2383,6 +2386,7 @@ pub fn Heap(comptime Binding: type) type {
                 self.young_bytes += total;
             }
             if (born_grey) {
+                @branchHint(.unlikely);
                 self.all_marks_clear = false;
                 if (self.concurrent.load(.acquire)) {
                     // Allocated on the mutator thread during a concurrent mark.
@@ -2440,7 +2444,7 @@ pub fn Heap(comptime Binding: type) type {
         }
 
         /// Allocate and initialize a GC-managed cell of type `T` in one call.
-        pub fn createInit(self: *Self, comptime T: type, kind: Kind, value: T) !*T {
+        pub inline fn createInit(self: *Self, comptime T: type, kind: Kind, value: T) !*T {
             const cell = try self.create(T, kind);
             cell.* = value;
             return cell;
@@ -2622,16 +2626,63 @@ pub fn Heap(comptime Binding: type) type {
                 self.bindingPublishCellAllocationBatch(raw, total, header_stride);
                 return out.len;
             } else {
-                const born_grey = self.marking.load(.acquire);
+                const born_grey = self.loadMarkingHot();
                 const id_base = allocateStableCellIdRange(out.len);
-                if (self.payload_index_enabled and !self.bindingUsesOwnedCellStorage(total)) {
+                const index_cells = self.payload_index_enabled and !self.bindingUsesOwnedCellStorage(total);
+                if (index_cells) {
                     if (std.math.cast(u32, out.len)) |n|
                         self.payload_index.ensureUnusedCapacity(self.backing, n) catch {};
                 }
-                for (out, 0..) |payload, i| {
-                    const h = headerOf(payload);
-                    const published = self.publishCellLocked(T, kind, h, born_grey, false, .init(id_base + i));
-                    std.debug.assert(published == payload);
+                if (!born_grey) {
+                    const nursery = self.isNurseryEnabled();
+                    const flags: u8 = if (nursery) header_young else 0;
+                    const age: u8 = if (nursery) 0 else tenured_age;
+                    const sync_meta = self.syncAllocMetadata();
+                    const chain = !owned_enumeration or nursery;
+                    var batch_head: ?*Header = if (owned_enumeration)
+                        (if (nursery) self.young_all else null)
+                    else
+                        self.all;
+                    var first_hdr: ?*Header = null;
+                    for (out, 0..) |payload, i| {
+                        const h = headerOf(payload);
+                        h.magic = header_magic;
+                        h.stable_id = .init(id_base + i);
+                        h.next = if (chain) batch_head else null;
+                        h.size = @intCast(@sizeOf(T));
+                        h.kind = kind;
+                        if (sync_meta) {
+                            @atomicStore(u8, &h.flags, flags, .release);
+                        } else {
+                            h.flags = flags;
+                        }
+                        h.age = age;
+                        if (chain) {
+                            if (first_hdr == null) first_hdr = h;
+                            batch_head = h;
+                        }
+                        if (index_cells) self.indexPayloadLocked(h);
+                    }
+                    if (owned_enumeration) {
+                        if (nursery) self.young_all = batch_head;
+                    } else {
+                        if (self.sweeping) {
+                            @branchHint(.unlikely);
+                            if (self.all == null) self.sweep_new_tail = first_hdr;
+                        }
+                        self.all = batch_head;
+                    }
+                    self.noteAllocationAccounting(out.len, total * out.len);
+                    if (nursery) {
+                        self.young_cells += out.len;
+                        self.young_bytes += total * out.len;
+                    }
+                } else {
+                    for (out, 0..) |payload, i| {
+                        const h = headerOf(payload);
+                        const published = self.publishCellLocked(T, kind, h, born_grey, false, .init(id_base + i));
+                        std.debug.assert(published == payload);
+                    }
                 }
             }
             const raw: []*anyopaque = @as([*]*anyopaque, @ptrCast(out.ptr))[0..out.len];
@@ -3133,7 +3184,7 @@ pub fn Heap(comptime Binding: type) type {
             return self.markStepInternal(budget);
         }
 
-        fn markStepInternal(self: *Self, budget: usize) bool {
+        fn markStepComptime(self: *Self, comptime bounded: bool, budget: usize) bool {
             var v = VisitorFor(.full_stw){ .heap = self };
             var n: usize = 0;
             while (self.mark_stack.pop()) |h| {
@@ -3144,13 +3195,22 @@ pub fn Heap(comptime Binding: type) type {
                     @prefetch(self.mark_stack.items[0], .{ .rw = .read, .locality = 1 });
                 self.noteWeakContainer(h);
                 Binding.trace(payloadOf(h), h.kind, &v);
-                n += 1;
-                if (budget != 0 and n >= budget) return self.mark_stack.items.len == 0 and !self.mark_overflow.load(.acquire);
+                if (comptime bounded) {
+                    n += 1;
+                    if (n >= budget) return self.mark_stack.items.len == 0 and !self.mark_overflow.load(.acquire);
+                }
             }
-            if (budget == 0 and self.mark_overflow.load(.acquire)) {
-                self.drainMarkOverflow(&v, false);
+            if (comptime !bounded) {
+                if (self.mark_overflow.load(.acquire)) {
+                    self.drainMarkOverflow(&v, false);
+                }
             }
             return self.mark_stack.items.len == 0 and !self.mark_overflow.load(.acquire);
+        }
+
+        fn markStepInternal(self: *Self, budget: usize) bool {
+            if (budget == 0) return self.markStepComptime(false, 0);
+            return self.markStepComptime(true, budget);
         }
 
         /// Finish an incremental mark (stop-the-world tail): re-scan the roots,

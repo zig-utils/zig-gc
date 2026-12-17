@@ -57,14 +57,8 @@ var next_stable_cell_id: AtomicU64 = .init(1);
 threadlocal var stable_cell_id_next: u64 = 0;
 threadlocal var stable_cell_id_end: u64 = 0;
 
-pub fn allocateStableCellIdRange(count: usize) u64 {
-    std.debug.assert(count > 0);
-    const n: u64 = @intCast(count);
-    if (stable_cell_id_end - stable_cell_id_next >= n) {
-        const id = stable_cell_id_next;
-        stable_cell_id_next += n;
-        return id;
-    }
+fn allocateStableCellIdRangeSlow(n: u64) u64 {
+    @branchHint(.cold);
     const block = @max(stable_cell_id_block_size, n);
     const first = next_stable_cell_id.fetchAdd(block, .monotonic);
     if (first == 0 or first > std.math.maxInt(u64) - block)
@@ -76,7 +70,18 @@ pub fn allocateStableCellIdRange(count: usize) u64 {
     return first;
 }
 
-pub fn allocateStableCellId() StableCellId {
+pub inline fn allocateStableCellIdRange(count: usize) u64 {
+    std.debug.assert(count > 0);
+    const n: u64 = @intCast(count);
+    if (stable_cell_id_end - stable_cell_id_next >= n) {
+        const id = stable_cell_id_next;
+        stable_cell_id_next += n;
+        return id;
+    }
+    return allocateStableCellIdRangeSlow(n);
+}
+
+pub inline fn allocateStableCellId() StableCellId {
     return .init(allocateStableCellIdRange(1));
 }
 
