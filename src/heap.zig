@@ -582,241 +582,320 @@ pub fn Heap(comptime Binding: type) type {
 
         const AddrEntry = struct { start: usize, end: usize, header: *Header };
         const CollectionKind = enum { full, minor };
+        const VisitorMode = enum { dynamic, full_stw, full_concurrent, minor };
 
-        pub const Visitor = struct {
-            heap: *Self,
-            /// Local diagnostic mirror of a collector scratch failure. The
-            /// Heap's sticky attempt flag is authoritative: every mark-work
-            /// failure aborts before weak clearing or sweep.
-            oom: bool = false,
-            /// Minor cycles only: set when the cell being traced refers to a
-            /// young cell. Collector loops reset it per traced cell and copy it
-            /// into `header_young_edge`.
-            young_edge: bool = false,
+        /// Small stack-allocated multi-bucket release cache for bindings that
+        /// implement `freeCellStorageBatch`. Keeps up to 4 active size classes
+        /// batched simultaneously so interleaved allocations (e.g. strings and
+        /// objects) don't collapse to single-cell flushes.
+        const ReleaseBatchCache = struct {
+            const bucket_count = 4;
+            const bucket_capacity = 64;
+            const Bucket = struct {
+                bytes: usize = 0,
+                len: usize = 0,
+                items: [bucket_capacity]*anyopaque = undefined,
+            };
 
-            /// Mark a strong reference. Null-safe and idempotent (tri-color:
-            /// white→grey on first sight, pushed once). The white→grey claim is
-            /// atomic under a concurrent mark so the marker and a mutator's
-            /// `writeBarrier` never both push the same cell.
-            pub fn mark(v: *Visitor, cell: ?*anyopaque) void {
-                const p = cell orelse return;
-                const h = Self.headerOf(p);
-                if (h.magic != header_magic) std.debug.panic("GC mark of non-GC cell at 0x{x}", .{@intFromPtr(p)});
-                v.markHeader(h);
-            }
+            buckets: [bucket_count]Bucket = @splat(.{}),
 
-            /// Labeled edge variants let bindings retain precise provenance in
-            /// corruption diagnostics without adding work to successful marks.
-            pub fn markProperty(v: *Visitor, name: []const u8, cell: ?*anyopaque) void {
-                const p = cell orelse return;
-                const h = Self.headerOf(p);
-                if (h.magic != header_magic) std.debug.panic(
-                    "GC mark of non-GC cell at 0x{x} from property {s}",
-                    .{ @intFromPtr(p), name },
-                );
-                v.markHeader(h);
-            }
-
-            pub fn markIndex(v: *Visitor, index: usize, cell: ?*anyopaque) void {
-                const p = cell orelse return;
-                const h = Self.headerOf(p);
-                if (h.magic != header_magic) std.debug.panic(
-                    "GC mark of non-GC cell at 0x{x} from index {d}",
-                    .{ @intFromPtr(p), index },
-                );
-                v.markHeader(h);
-            }
-
-            pub fn markVariable(v: *Visitor, name: []const u8, cell: ?*anyopaque) void {
-                const p = cell orelse return;
-                const h = Self.headerOf(p);
-                if (h.magic != header_magic) std.debug.panic(
-                    "GC mark of non-GC cell at 0x{x} from variable {s}",
-                    .{ @intFromPtr(p), name },
-                );
-                v.markHeader(h);
-            }
-
-            pub fn markInternal(v: *Visitor, name: []const u8, cell: ?*anyopaque) void {
-                const p = cell orelse return;
-                const h = Self.headerOf(p);
-                if (h.magic != header_magic) std.debug.panic(
-                    "GC mark of non-GC cell at 0x{x} from internal slot {s}",
-                    .{ @intFromPtr(p), name },
-                );
-                v.markHeader(h);
-            }
-
-            fn markHeader(v: *Visitor, h: *Header) void {
-                if (v.heap.collection_kind == .minor) {
-                    if (!headerFlagLoad(h, header_young, .monotonic)) return;
-                    // An edge to a cell this cycle promotes becomes old-to-old;
-                    // only a child that stays young needs its referrer carded.
-                    if (h.age +| 1 < v.heap.tenuring_age) v.young_edge = true;
+            fn push(self: *@This(), ctx: *Binding, total: usize, allocation: *anyopaque) void {
+                var empty_idx: ?usize = null;
+                var fullest_idx: usize = 0;
+                for (&self.buckets, 0..) |*bucket, i| {
+                    if (bucket.len != 0 and bucket.bytes == total) {
+                        bucket.items[bucket.len] = allocation;
+                        bucket.len += 1;
+                        if (bucket.len == bucket_capacity) {
+                            Binding.freeCellStorageBatch(ctx, bucket.bytes, &bucket.items);
+                            bucket.len = 0;
+                        }
+                        return;
+                    }
+                    if (bucket.len == 0 and empty_idx == null) empty_idx = i;
+                    if (bucket.len > self.buckets[fullest_idx].len) fullest_idx = i;
                 }
-                if (!v.heap.claimMark(h)) return; // already grey/black
-                v.heap.mark_stack.append(v.heap.aux, h) catch {
-                    v.oom = true;
-                    v.heap.noteMarkWorkFailure();
+                const target_idx = empty_idx orelse blk: {
+                    const victim = &self.buckets[fullest_idx];
+                    Binding.freeCellStorageBatch(ctx, victim.bytes, victim.items[0..victim.len]);
+                    victim.len = 0;
+                    break :blk fullest_idx;
                 };
+                const bucket = &self.buckets[target_idx];
+                bucket.bytes = total;
+                bucket.items[0] = allocation;
+                bucket.len = 1;
             }
 
-            /// Whether `cell` is one of this heap's managed payloads. Bindings use
-            /// this before marking legacy/embedder pointers that may still point
-            /// outside the GC heap. Unlike `mark`, this predicate must tolerate
-            /// stale or wild values: root tracers often use it specifically at
-            /// mixed ownership boundaries, where a header peek would turn a bad
-            /// legacy pointer into a collector crash. So this walks the heap's
-            /// live-cell list for an exact payload match instead of reading from
-            /// the candidate address. The walk is intentionally paid only by
-            /// "maybe managed" compatibility edges; precise edges should call
-            /// `mark` directly.
-            pub fn isManaged(v: *Visitor, cell: ?*anyopaque) bool {
-                const p = cell orelse return false;
-                return v.heap.headerForPayload(p) != null;
-            }
-
-            /// Whether a cell is already black/grey in the current collection.
-            /// Used by ephemeron tables: if the key is live, the value is a
-            /// strong edge; if the key stays white, the entry is weak.
-            pub fn isMarked(v: *Visitor, cell: ?*anyopaque) bool {
-                const p = cell orelse return false;
-                if (v.heap.collection_kind == .minor) {
-                    if (!headerFlagLoad(Self.headerOf(p), header_young, .monotonic)) return true;
-                    v.young_edge = true;
+            fn flushAll(self: *@This(), ctx: *Binding) void {
+                for (&self.buckets) |*bucket| {
+                    if (bucket.len != 0) {
+                        Binding.freeCellStorageBatch(ctx, bucket.bytes, bucket.items[0..bucket.len]);
+                        bucket.len = 0;
+                    }
                 }
-                // Atomic: the parallel marker reads `marked` (here, in the sweep
-                // phase, and in conservative marking) while a mutator's `claimMark`
-                // write barrier CASes it (`.acq_rel`); a plain read races that. A
-                // relaxed load is a plain mov — the marking-phase handshake already
-                // orders it — so this is free.
-                return headerFlagLoad(Self.headerOf(p), header_marked, .monotonic);
-            }
-
-            /// Conservatively mark a machine word if it points at the payload
-            /// of a managed cell. This is intentionally opt-in: precise
-            /// embedders should keep using `mark`, while runtimes that need to
-            /// root native stacks can scan a stack/register spill range without
-            /// teaching the collector about their frame layout.
-            pub fn markConservativeWord(v: *Visitor, word: usize) void {
-                const h = v.heap.headerForInteriorAddress(word) orelse return;
-                if (v.heap.collection_kind == .minor) {
-                    if (!headerFlagLoad(h, header_young, .monotonic)) return;
-                    v.young_edge = true;
-                }
-                // `claimMark` is the atomic CAS under a concurrent/parallel mark
-                // (and a plain check otherwise), so a conservative root claim
-                // can't race a peer mutator's `writeBarrier` claim on the same
-                // cell. `mark_stack` stays collector-private, so the append is
-                // single-threaded.
-                if (!v.heap.claimMark(h)) return;
-                v.heap.mark_stack.append(v.heap.aux, h) catch {
-                    v.oom = true;
-                    v.heap.noteMarkWorkFailure();
-                };
-            }
-
-            /// Scan a word-aligned range, inclusive of `start` and spanning
-            /// `words` machine words. The caller owns choosing safe stack or
-            /// register-spill bounds for its platform.
-            pub fn markConservativeWords(v: *Visitor, start: [*]const usize, words: usize) void {
-                var i: usize = 0;
-                while (i < words) : (i += 1) v.markConservativeWord(start[i]);
-            }
-
-            /// Nonzero only while a stop-the-world minor cycle traces: a stamp
-            /// unique to this attempt across every heap. A binding may record it
-            /// on a shared non-cell container (a captured frame, a constant
-            /// pool) and skip that container when it meets the stamp again in
-            /// the same attempt, because the graph cannot change mid-cycle and
-            /// marking is idempotent. Zero means trace normally: full,
-            /// incremental, and concurrent marking never deduplicate.
-            pub fn minorTraceEpoch(v: *Visitor) u64 {
-                return if (v.heap.collection_kind == .minor) v.heap.minor_trace_epoch else 0;
-            }
-
-            /// Whether this trace is running on the marker thread *concurrently*
-            /// with live mutators (M3). Bindings whose cells have internally
-            /// mutable storage (a growable slot/element vector behind a lock)
-            /// must, when this is true, read that storage under the same lock the
-            /// mutator takes — otherwise the marker's read races a mutator's
-            /// append/realloc. False under stop-the-world (M1) and GIL-held
-            /// incremental (M2) marking, where the world is quiescent during the
-            /// read, so the binding can skip the lock on those paths.
-            pub fn concurrent(v: *Visitor) bool {
-                return v.heap.concurrent.load(.acquire);
-            }
-
-            /// Defer this (already-marked) cell's *tracing* to the world-stopped
-            /// `finishConcurrentMark`. For cells whose mutable storage is too
-            /// entangled to read safely mid-mark (e.g. a generator whose `exec`
-            /// is the live VM stack, or an iterator helper whose fields update
-            /// around JS callbacks): the binding calls this from `trace` when
-            /// `concurrent()`, so the cell survives this cycle (it is marked) but
-            /// its children are discovered at finish, when the mutator is
-            /// quiescent and the storage is stable. A no-op outside a concurrent
-            /// mark (the caller should just trace normally then).
-            pub fn deferToFinish(v: *Visitor, cell: *anyopaque) void {
-                v.heap.deferred_trace.append(v.heap.aux, Self.headerOf(cell)) catch {
-                    v.oom = true;
-                    v.heap.noteMarkWorkFailure();
-                };
-            }
-
-            /// A weak slot may be cleared only by a cycle that processes its
-            /// owner, so a young weak target keeps the owner carded.
-            fn noteWeakReferent(v: *Visitor, target: *anyopaque) void {
-                if (v.heap.collection_kind != .minor) return;
-                // Weak registration can run inside the sweep's ephemeron drain,
-                // which holds `alloc_lock`; use only the lock-free ownership
-                // proof and treat an unproven target as young.
-                const candidate = Self.headerOf(target);
-                if (v.heap.bindingOwnsCellAllocation(@ptrCast(candidate)) and candidate.magic == header_magic) {
-                    if (headerFlagLoad(candidate, header_young, .monotonic)) v.young_edge = true;
-                } else {
-                    v.young_edge = true;
-                }
-            }
-
-            /// Register a weak slot. After marking completes, if its target
-            /// stayed white the slot is set to null (the cell is dying).
-            pub fn markWeak(v: *Visitor, slot: *?*anyopaque) void {
-                if (slot.*) |target| v.noteWeakReferent(target);
-                const h = v.heap;
-                if (!h.syncAllocMetadata() and !h.concurrent.load(.acquire) and
-                    h.weak_slots.items.len < h.weak_slots.capacity)
-                {
-                    h.weak_slots.appendAssumeCapacity(slot);
-                    return;
-                }
-                h.lockWeak();
-                defer h.unlockWeak();
-                h.weak_slots.append(h.aux, slot) catch {
-                    v.oom = true;
-                    h.noteMarkWorkFailure();
-                };
-            }
-
-            /// Register an externally synchronized weak slot. Clearing uses a
-            /// CAS so a concurrent embedder clear cannot race a plain store and
-            /// a future retargeting API cannot lose a newly published target.
-            pub fn markWeakAtomic(v: *Visitor, slot: *std.atomic.Value(?*anyopaque)) void {
-                if (slot.load(.acquire)) |target| v.noteWeakReferent(target);
-                const h = v.heap;
-                if (!h.syncAllocMetadata() and !h.concurrent.load(.acquire) and
-                    h.weak_atomic_slots.items.len < h.weak_atomic_slots.capacity)
-                {
-                    h.weak_atomic_slots.appendAssumeCapacity(slot);
-                    return;
-                }
-                h.lockWeak();
-                defer h.unlockWeak();
-                h.weak_atomic_slots.append(h.aux, slot) catch {
-                    v.oom = true;
-                    h.noteMarkWorkFailure();
-                };
             }
         };
+
+        pub const Visitor = VisitorFor(.dynamic);
+
+        fn VisitorFor(comptime mode: VisitorMode) type {
+            return struct {
+                const V = @This();
+                heap: *Self,
+                /// Local diagnostic mirror of a collector scratch failure. The
+                /// Heap's sticky attempt flag is authoritative: every mark-work
+                /// failure aborts before weak clearing or sweep.
+                oom: bool = false,
+                /// Minor cycles only: set when the cell being traced refers to a
+                /// young cell. Collector loops reset it per traced cell and copy it
+                /// into `header_young_edge`.
+                young_edge: bool = false,
+
+                inline fn isMinor(v: *const V) bool {
+                    return switch (mode) {
+                        .minor => true,
+                        .full_stw, .full_concurrent => false,
+                        .dynamic => v.heap.collection_kind == .minor,
+                    };
+                }
+
+                inline fn pushMarkStack(v: *V, h: *Header) void {
+                    if (v.heap.mark_stack.items.len < v.heap.mark_stack.capacity) {
+                        v.heap.mark_stack.appendAssumeCapacity(h);
+                        return;
+                    }
+                    v.heap.mark_stack.append(v.heap.aux, h) catch {
+                        v.oom = true;
+                        v.heap.noteMarkWorkFailure();
+                    };
+                }
+
+                /// Mark a strong reference. Null-safe and idempotent (tri-color:
+                /// white→grey on first sight, pushed once). The white→grey claim is
+                /// atomic under a concurrent mark so the marker and a mutator's
+                /// `writeBarrier` never both push the same cell.
+                pub fn mark(v: *V, cell: ?*anyopaque) void {
+                    const p = cell orelse return;
+                    const h = Self.headerOf(p);
+                    if (h.magic != header_magic) std.debug.panic("GC mark of non-GC cell at 0x{x}", .{@intFromPtr(p)});
+                    v.markHeader(h);
+                }
+
+                /// Labeled edge variants let bindings retain precise provenance in
+                /// corruption diagnostics without adding work to successful marks.
+                pub fn markProperty(v: *V, name: []const u8, cell: ?*anyopaque) void {
+                    const p = cell orelse return;
+                    const h = Self.headerOf(p);
+                    if (h.magic != header_magic) std.debug.panic(
+                        "GC mark of non-GC cell at 0x{x} from property {s}",
+                        .{ @intFromPtr(p), name },
+                    );
+                    v.markHeader(h);
+                }
+
+                pub fn markIndex(v: *V, index: usize, cell: ?*anyopaque) void {
+                    const p = cell orelse return;
+                    const h = Self.headerOf(p);
+                    if (h.magic != header_magic) std.debug.panic(
+                        "GC mark of non-GC cell at 0x{x} from index {d}",
+                        .{ @intFromPtr(p), index },
+                    );
+                    v.markHeader(h);
+                }
+
+                pub fn markVariable(v: *V, name: []const u8, cell: ?*anyopaque) void {
+                    const p = cell orelse return;
+                    const h = Self.headerOf(p);
+                    if (h.magic != header_magic) std.debug.panic(
+                        "GC mark of non-GC cell at 0x{x} from variable {s}",
+                        .{ @intFromPtr(p), name },
+                    );
+                    v.markHeader(h);
+                }
+
+                pub fn markInternal(v: *V, name: []const u8, cell: ?*anyopaque) void {
+                    const p = cell orelse return;
+                    const h = Self.headerOf(p);
+                    if (h.magic != header_magic) std.debug.panic(
+                        "GC mark of non-GC cell at 0x{x} from internal slot {s}",
+                        .{ @intFromPtr(p), name },
+                    );
+                    v.markHeader(h);
+                }
+
+                inline fn markHeader(v: *V, h: *Header) void {
+                    switch (mode) {
+                        .minor => {
+                            const flags = h.flags;
+                            if ((flags & header_young) == 0) return;
+                            // An edge to a cell this cycle promotes becomes old-to-old;
+                            // only a child that stays young needs its referrer carded.
+                            if (h.age +| 1 < v.heap.tenuring_age) v.young_edge = true;
+                            if ((flags & header_marked) != 0) return;
+                            h.flags = flags | header_marked;
+                            v.heap.marked_count += 1;
+                            v.pushMarkStack(h);
+                        },
+                        .full_stw => {
+                            const flags = h.flags;
+                            if ((flags & header_marked) != 0) return;
+                            h.flags = flags | header_marked;
+                            v.heap.marked_count += 1;
+                            v.pushMarkStack(h);
+                        },
+                        .full_concurrent => {
+                            if (!headerFlagSetIfClear(h, header_marked, .acq_rel)) return;
+                            _ = @atomicRmw(usize, &v.heap.marked_count, .Add, 1, .monotonic);
+                            v.pushMarkStack(h);
+                        },
+                        .dynamic => {
+                            if (v.heap.collection_kind == .minor) {
+                                if (!headerFlagLoad(h, header_young, .monotonic)) return;
+                                if (h.age +| 1 < v.heap.tenuring_age) v.young_edge = true;
+                            }
+                            if (!v.heap.claimMark(h)) return; // already grey/black
+                            v.pushMarkStack(h);
+                        },
+                    }
+                }
+
+                /// Whether `cell` is one of this heap's managed payloads. Bindings use
+                /// this before marking legacy/embedder pointers that may still point
+                /// outside the GC heap.
+                pub fn isManaged(v: *V, cell: ?*anyopaque) bool {
+                    const p = cell orelse return false;
+                    return v.heap.headerForPayload(p) != null;
+                }
+
+                /// Whether a cell is already black/grey in the current collection.
+                /// Used by ephemeron tables: if the key is live, the value is a
+                /// strong edge; if the key stays white, the entry is weak.
+                pub fn isMarked(v: *V, cell: ?*anyopaque) bool {
+                    const p = cell orelse return false;
+                    const h = Self.headerOf(p);
+                    if (v.isMinor()) {
+                        const raw = @atomicLoad(u8, &h.flags, .monotonic);
+                        if ((raw & header_young) == 0) return true;
+                        if (h.age +| 1 < v.heap.tenuring_age) v.young_edge = true;
+                        return (raw & header_marked) != 0;
+                    }
+                    return headerFlagLoad(h, header_marked, .monotonic);
+                }
+
+                /// Conservatively mark a machine word if it points at the payload
+                /// of a managed cell.
+                pub fn markConservativeWord(v: *V, word: usize) void {
+                    const h = v.heap.headerForInteriorAddress(word) orelse return;
+                    v.markHeader(h);
+                }
+
+                /// Scan a word-aligned range, inclusive of `start` and spanning
+                /// `words` machine words. The caller owns choosing safe stack or
+                /// register-spill bounds for its platform.
+                pub fn markConservativeWords(v: *V, start: [*]const usize, words: usize) void {
+                    var i: usize = 0;
+                    while (i < words) : (i += 1) v.markConservativeWord(start[i]);
+                }
+
+                /// Nonzero only while a stop-the-world minor cycle traces: a stamp
+                /// unique to this attempt across every heap.
+                pub fn minorTraceEpoch(v: *V) u64 {
+                    return switch (mode) {
+                        .minor => v.heap.minor_trace_epoch,
+                        .full_stw, .full_concurrent => 0,
+                        .dynamic => if (v.heap.collection_kind == .minor) v.heap.minor_trace_epoch else 0,
+                    };
+                }
+
+                /// Whether this trace is running on the marker thread *concurrently*
+                /// with live mutators (M3).
+                pub fn concurrent(v: *V) bool {
+                    return switch (mode) {
+                        .full_concurrent => true,
+                        .full_stw, .minor => false,
+                        .dynamic => v.heap.concurrent.load(.acquire),
+                    };
+                }
+
+                /// Defer this (already-marked) cell's *tracing* to the world-stopped
+                /// `finishConcurrentMark`.
+                pub fn deferToFinish(v: *V, cell: *anyopaque) void {
+                    v.heap.deferred_trace.append(v.heap.aux, Self.headerOf(cell)) catch {
+                        v.oom = true;
+                        v.heap.noteMarkWorkFailure();
+                    };
+                }
+
+                /// A weak slot may be cleared only by a cycle that processes its
+                /// owner, so a young weak target keeps the owner carded.
+                fn noteWeakReferent(v: *V, target: *anyopaque) void {
+                    if (!v.isMinor()) return;
+                    // Weak registration can run inside the sweep's ephemeron drain,
+                    // which holds `alloc_lock`; use only the lock-free ownership
+                    // proof and treat an unproven target as young.
+                    const candidate = Self.headerOf(target);
+                    if (v.heap.bindingOwnsCellAllocation(@ptrCast(candidate)) and candidate.magic == header_magic) {
+                        if (headerFlagLoad(candidate, header_young, .monotonic) and
+                            candidate.age +| 1 < v.heap.tenuring_age)
+                        {
+                            v.young_edge = true;
+                        }
+                    } else if (v.heap.tenuring_age > 1) {
+                        v.young_edge = true;
+                    }
+                }
+
+                /// Register a weak slot. After marking completes, if its target
+                /// stayed white the slot is set to null (the cell is dying).
+                pub fn markWeak(v: *V, slot: *?*anyopaque) void {
+                    if (slot.*) |target| v.noteWeakReferent(target);
+                    const h = v.heap;
+                    if (comptime mode == .full_stw or mode == .minor) {
+                        if (!h.syncAllocMetadata() and h.weak_slots.items.len < h.weak_slots.capacity) {
+                            h.weak_slots.appendAssumeCapacity(slot);
+                            return;
+                        }
+                    } else if (!h.syncAllocMetadata() and !h.concurrent.load(.acquire) and
+                        h.weak_slots.items.len < h.weak_slots.capacity)
+                    {
+                        h.weak_slots.appendAssumeCapacity(slot);
+                        return;
+                    }
+                    h.lockWeak();
+                    defer h.unlockWeak();
+                    h.weak_slots.append(h.aux, slot) catch {
+                        v.oom = true;
+                        h.noteMarkWorkFailure();
+                    };
+                }
+
+                /// Register an externally synchronized weak slot. Clearing uses a
+                /// CAS so a concurrent embedder clear cannot race a plain store and
+                /// a future retargeting API cannot lose a newly published target.
+                pub fn markWeakAtomic(v: *V, slot: *std.atomic.Value(?*anyopaque)) void {
+                    if (slot.load(.acquire)) |target| v.noteWeakReferent(target);
+                    const h = v.heap;
+                    if (comptime mode == .full_stw or mode == .minor) {
+                        if (!h.syncAllocMetadata() and h.weak_atomic_slots.items.len < h.weak_atomic_slots.capacity) {
+                            h.weak_atomic_slots.appendAssumeCapacity(slot);
+                            return;
+                        }
+                    } else if (!h.syncAllocMetadata() and !h.concurrent.load(.acquire) and
+                        h.weak_atomic_slots.items.len < h.weak_atomic_slots.capacity)
+                    {
+                        h.weak_atomic_slots.appendAssumeCapacity(slot);
+                        return;
+                    }
+                    h.lockWeak();
+                    defer h.unlockWeak();
+                    h.weak_atomic_slots.append(h.aux, slot) catch {
+                        v.oom = true;
+                        h.noteMarkWorkFailure();
+                    };
+                }
+            };
+        }
 
         pub fn init(backing: std.mem.Allocator, ctx: *Binding) Self {
             return .{ .backing = backing, .aux = backing, .ctx = ctx };
@@ -1843,7 +1922,12 @@ pub fn Heap(comptime Binding: type) type {
             self.collection_kind = .full;
             _ = self.closeAndFoldPublicationShards();
             var it = self.cellIterator();
-            while (it.next()) |h| headerFlagClearPlain(h, header_marked);
+            while (it.next()) |h| {
+                if (!it.use_owned) {
+                    if (h.next) |nxt| @prefetch(nxt, .{ .rw = .read, .locality = 0 });
+                }
+                headerFlagClearPlain(h, header_marked);
+            }
             self.marked_count = 0;
             self.mark_stack.clearRetainingCapacity();
             // Reserve the mark stack to the live-cell count up front — the grey
@@ -1872,7 +1956,7 @@ pub fn Heap(comptime Binding: type) type {
             self.addr_index_built = false;
             self.marking.store(true, .release);
             self.publishCollectionPhase(.full_trace_begin);
-            var v = Visitor{ .heap = self };
+            var v = VisitorFor(.full_stw){ .heap = self };
             Binding.traceRoots(self.ctx, &v);
         }
 
@@ -1886,9 +1970,11 @@ pub fn Heap(comptime Binding: type) type {
         }
 
         fn markStepInternal(self: *Self, budget: usize) bool {
-            var v = Visitor{ .heap = self };
+            var v = VisitorFor(.full_stw){ .heap = self };
             var n: usize = 0;
             while (self.mark_stack.pop()) |h| {
+                if (self.mark_stack.items.len != 0)
+                    @prefetch(self.mark_stack.items[self.mark_stack.items.len - 1], .{ .rw = .read, .locality = 1 });
                 Binding.trace(payloadOf(h), h.kind, &v);
                 n += 1;
                 if (budget != 0 and n >= budget) return self.mark_stack.items.len == 0;
@@ -1909,10 +1995,12 @@ pub fn Heap(comptime Binding: type) type {
 
         fn finishMarkingInternal(self: *Self, rescan_roots: bool) void {
             std.debug.assert(self.marking.load(.acquire));
-            var v = Visitor{ .heap = self };
+            var v = VisitorFor(.full_stw){ .heap = self };
             if (rescan_roots) {
                 Binding.traceRoots(self.ctx, &v);
                 while (self.mark_stack.pop()) |h| {
+                    if (self.mark_stack.items.len != 0)
+                        @prefetch(self.mark_stack.items[self.mark_stack.items.len - 1], .{ .rw = .read, .locality = 1 });
                     Binding.trace(payloadOf(h), h.kind, &v);
                 }
             }
@@ -2192,7 +2280,7 @@ pub fn Heap(comptime Binding: type) type {
             if (self.parallel) self.unlockAlloc();
 
             self.publishCollectionPhase(.minor_trace_begin);
-            var v = Visitor{ .heap = self };
+            var v = VisitorFor(.minor){ .heap = self };
             Binding.traceRoots(self.ctx, &v);
             // Bindings may identify mutable side-cell kinds whose post-creation
             // stores are not fully owner-barriered. Those old cells must be
@@ -2223,7 +2311,11 @@ pub fn Heap(comptime Binding: type) type {
                     traceMinorCell(&v, h);
             }
             for (self.remembered_targets.items) |h| v.mark(payloadOf(h));
-            while (self.mark_stack.pop()) |h| traceMinorCell(&v, h);
+            while (self.mark_stack.pop()) |h| {
+                if (self.mark_stack.items.len != 0)
+                    @prefetch(self.mark_stack.items[self.mark_stack.items.len - 1], .{ .rw = .read, .locality = 1 });
+                traceMinorCell(&v, h);
+            }
             if (self.markWorkPublicationFailed()) {
                 self.abortMarkAttempt();
                 return .{ .status = .out_of_memory };
@@ -2263,7 +2355,7 @@ pub fn Heap(comptime Binding: type) type {
 
         /// Trace one cell during a minor cycle and record whether it refers to
         /// a cell that stays young, which decides whether it keeps a card.
-        inline fn traceMinorCell(v: *Visitor, h: *Header) void {
+        inline fn traceMinorCell(v: anytype, h: *Header) void {
             v.young_edge = false;
             Binding.trace(payloadOf(h), h.kind, v);
             if (v.young_edge) headerFlagSetPlain(h, header_young_edge);
@@ -2390,7 +2482,12 @@ pub fn Heap(comptime Binding: type) type {
             // Atomic store: a lagging peer's `claimMark` CAS (barrier path, no
             // `alloc_lock`) can touch the same `marked` byte concurrently. See
             // the whiten note in the doc comment above.
-            while (it.next()) |h| headerFlagStore(h, header_marked, false, .monotonic);
+            while (it.next()) |h| {
+                if (!it.use_owned) {
+                    if (h.next) |nxt| @prefetch(nxt, .{ .rw = .read, .locality = 0 });
+                }
+                headerFlagStore(h, header_marked, false, .monotonic);
+            }
             self.marked_count = 0;
             self.mark_stack.clearRetainingCapacity();
             // Pre-reserve the mark stack to the live-cell count (see the note in
@@ -2421,7 +2518,7 @@ pub fn Heap(comptime Binding: type) type {
             // atomic now that `concurrent` is set, so this is safe to run while
             // peers allocate.
             self.publishCollectionPhase(.full_trace_begin);
-            var v = Visitor{ .heap = self };
+            var v = VisitorFor(.full_concurrent){ .heap = self };
             Binding.traceRoots(self.ctx, &v);
         }
 
@@ -2431,8 +2528,10 @@ pub fn Heap(comptime Binding: type) type {
         /// point — not final until the world is stopped for `finishConcurrentMark`).
         pub fn concurrentMarkRound(self: *Self) bool {
             if (self.markWorkPublicationFailed()) return true;
-            var v = Visitor{ .heap = self };
+            var v = VisitorFor(.full_concurrent){ .heap = self };
             while (self.mark_stack.pop()) |h| {
+                if (self.mark_stack.items.len != 0)
+                    @prefetch(self.mark_stack.items[self.mark_stack.items.len - 1], .{ .rw = .read, .locality = 1 });
                 Binding.trace(payloadOf(h), h.kind, &v);
             }
             self.lockBarrier();
@@ -2458,7 +2557,7 @@ pub fn Heap(comptime Binding: type) type {
                 self.abortMarkAttempt();
                 return;
             }
-            var v = Visitor{ .heap = self };
+            var v = VisitorFor(.full_stw){ .heap = self };
             if (self.appendMarkSlice(self.barrier_buf.items)) self.barrier_buf.clearRetainingCapacity();
             // Fold in cells born during the cycle: now world-stopped, their
             // payloads are complete, so tracing them is safe. They are already
@@ -2471,6 +2570,8 @@ pub fn Heap(comptime Binding: type) type {
             self.deferred_trace.clearRetainingCapacity();
             Binding.traceRoots(self.ctx, &v); // catch cells moved onto a root mid-mark
             while (self.mark_stack.pop()) |h| {
+                if (self.mark_stack.items.len != 0)
+                    @prefetch(self.mark_stack.items[self.mark_stack.items.len - 1], .{ .rw = .read, .locality = 1 });
                 Binding.trace(payloadOf(h), h.kind, &v);
             }
             if (self.markWorkPublicationFailed()) {
@@ -2526,14 +2627,8 @@ pub fn Heap(comptime Binding: type) type {
         /// caller aborts (`abortConcurrentMarkParallel`), freeing nothing.
         pub fn finishConcurrentMarkParallel(self: *Self) bool {
             std.debug.assert(self.parallel and self.marking.load(.acquire) and self.concurrent.load(.acquire));
-            var v = Visitor{ .heap = self };
+            var v = VisitorFor(.full_concurrent){ .heap = self };
             if (self.markWorkPublicationFailed()) return false;
-            // Fold the born cells (initialized, per the caller's stability
-            // guarantee) and any deferred cells under `alloc_lock` so a peer
-            // can't append a fresh half-built born cell while we read the list.
-            // Tracing these born cells is what catches their creation-time
-            // references (e.g. an `Environment.parent`) which the insertion
-            // barrier does NOT cover — so their (possibly white) parents survive.
             self.lockAlloc();
             if (self.appendMarkSlice(self.born_concurrent.items)) self.born_concurrent.clearRetainingCapacity();
             if (self.appendMarkSlice(self.deferred_trace.items)) self.deferred_trace.clearRetainingCapacity();
@@ -2548,7 +2643,11 @@ pub fn Heap(comptime Binding: type) type {
             var passes: usize = 0;
             var drained = false;
             while (passes < 64) : (passes += 1) {
-                while (self.mark_stack.pop()) |h| Binding.trace(payloadOf(h), h.kind, &v);
+                while (self.mark_stack.pop()) |h| {
+                    if (self.mark_stack.items.len != 0)
+                        @prefetch(self.mark_stack.items[self.mark_stack.items.len - 1], .{ .rw = .read, .locality = 1 });
+                    Binding.trace(payloadOf(h), h.kind, &v);
+                }
                 self.lockBarrier();
                 const handed = self.barrier_buf.items.len;
                 if (handed > 0) {
@@ -2684,7 +2783,7 @@ pub fn Heap(comptime Binding: type) type {
         /// Finalizers run here must not allocate from this heap (they would
         /// re-enter `lockAlloc` — a non-reentrant leaf spinlock); this engine's
         /// finalizers only release native side storage, never allocate cells.
-        fn sweepPhase(self: *Self, v: *Visitor) bool {
+        fn sweepPhase(self: *Self, v: anytype) bool {
             if (self.parallel) self.lockAlloc();
             defer if (self.parallel) self.unlockAlloc();
             return self.sweepPhaseLocked(v);
@@ -2701,7 +2800,7 @@ pub fn Heap(comptime Binding: type) type {
         /// The sweep tail proper, assuming `alloc_lock` is already held under
         /// `parallel` (the parallel finish holds it across its born-empty check
         /// and the sweep so no cell is born in between).
-        fn sweepPhaseLocked(self: *Self, v: *Visitor) bool {
+        fn sweepPhaseLocked(self: *Self, v: anytype) bool {
             const minor = self.collection_kind == .minor;
             const owned_enumeration = self.bindingEnumeratesOwnedCells();
             // The intrusive list keeps every young cell ahead of every old one,
@@ -2816,19 +2915,20 @@ pub fn Heap(comptime Binding: type) type {
             var cycle_retained_young_bytes: usize = 0;
             var cycle_promoted_cells: usize = 0;
             var cycle_promoted_bytes: usize = 0;
-            const release_batch_capacity = 64;
-            var release_batch: [release_batch_capacity]*anyopaque = undefined;
-            var release_batch_len: usize = 0;
-            var release_batch_bytes: usize = 0;
+            var release_cache: if (@hasDecl(Binding, "freeCellStorageBatch")) ReleaseBatchCache else void =
+                if (@hasDecl(Binding, "freeCellStorageBatch")) .{} else {};
             var prev: ?*Header = null;
             var cells = self.cellIterator();
             while (cells.next()) |h| {
+                const next = h.next;
+                if (!owned_enumeration) {
+                    if (next) |nxt| @prefetch(nxt, .{ .rw = .read, .locality = 0 });
+                }
                 const young = headerFlagLoad(h, header_young, .monotonic);
                 if (minor and !young) {
                     if (owned_enumeration) continue;
                     break;
                 }
-                const next = h.next;
                 const total = header_stride + headerPayloadSize(h);
                 if (minor and young) cycle_young_bytes += total;
                 if (headerFlagLoad(h, header_marked, .monotonic)) {
@@ -2889,25 +2989,15 @@ pub fn Heap(comptime Binding: type) type {
                         cycle_reclaimed_young_bytes += total;
                     }
                     if (@hasDecl(Binding, "freeCellStorageBatch")) {
-                        if (release_batch_len != 0 and release_batch_bytes != total) {
-                            Binding.freeCellStorageBatch(self.ctx, release_batch_bytes, release_batch[0..release_batch_len]);
-                            release_batch_len = 0;
-                        }
-                        release_batch_bytes = total;
-                        release_batch[release_batch_len] = h;
-                        release_batch_len += 1;
-                        if (release_batch_len == release_batch.len) {
-                            Binding.freeCellStorageBatch(self.ctx, release_batch_bytes, &release_batch);
-                            release_batch_len = 0;
-                        }
+                        release_cache.push(self.ctx, total, h);
                     } else {
                         const base: [*]align(16) u8 = @ptrCast(@alignCast(h));
                         self.backing.free(base[0..total]);
                     }
                 }
             }
-            if (@hasDecl(Binding, "freeCellStorageBatch") and release_batch_len != 0)
-                Binding.freeCellStorageBatch(self.ctx, release_batch_bytes, release_batch[0..release_batch_len]);
+            if (@hasDecl(Binding, "freeCellStorageBatch"))
+                release_cache.flushAll(self.ctx);
 
             // Binding calls inside the sweep can otherwise force these hot
             // heap fields to be reloaded and stored for every dead cell. The
@@ -2957,14 +3047,14 @@ pub fn Heap(comptime Binding: type) type {
             return h.magic == header_magic and !headerFlagLoad(h, header_young, .monotonic);
         }
 
-        fn traceEphemeronOf(self: *Self, v: *Visitor, h: *Header) void {
+        fn traceEphemeronOf(self: *Self, v: anytype, h: *Header) void {
             if (self.collection_kind != .minor) {
                 Binding.traceEphemeron(self.ctx, payloadOf(h), h.kind, v);
                 return;
             }
             v.young_edge = false;
             Binding.traceEphemeron(self.ctx, payloadOf(h), h.kind, v);
-            if (v.young_edge) headerFlagStore(h, header_young_edge, true, .monotonic);
+            if (v.young_edge) headerFlagSetPlain(h, header_young_edge);
         }
 
         fn afterWeakOf(self: *Self, h: *Header) void {
@@ -3045,10 +3135,8 @@ pub fn Heap(comptime Binding: type) type {
 
         fn deinitImpl(self: *Self, free_cell_storage: bool) void {
             _ = self.closeAndFoldPublicationShards();
-            const release_batch_capacity = 64;
-            var release_batch: [release_batch_capacity]*anyopaque = undefined;
-            var release_batch_len: usize = 0;
-            var release_batch_bytes: usize = 0;
+            var release_cache: if (@hasDecl(Binding, "freeCellStorageBatch")) ReleaseBatchCache else void =
+                if (@hasDecl(Binding, "freeCellStorageBatch")) .{} else {};
             var cells = self.cellIterator();
             while (cells.next()) |h| {
                 const total = header_stride + headerPayloadSize(h);
@@ -3057,25 +3145,15 @@ pub fn Heap(comptime Binding: type) type {
                 h.magic = 0;
                 if (free_cell_storage) {
                     if (@hasDecl(Binding, "freeCellStorageBatch")) {
-                        if (release_batch_len != 0 and release_batch_bytes != total) {
-                            Binding.freeCellStorageBatch(self.ctx, release_batch_bytes, release_batch[0..release_batch_len]);
-                            release_batch_len = 0;
-                        }
-                        release_batch_bytes = total;
-                        release_batch[release_batch_len] = h;
-                        release_batch_len += 1;
-                        if (release_batch_len == release_batch.len) {
-                            Binding.freeCellStorageBatch(self.ctx, release_batch_bytes, &release_batch);
-                            release_batch_len = 0;
-                        }
+                        release_cache.push(self.ctx, total, h);
                     } else {
                         const base: [*]align(16) u8 = @ptrCast(@alignCast(h));
                         self.backing.free(base[0..total]);
                     }
                 }
             }
-            if (free_cell_storage and @hasDecl(Binding, "freeCellStorageBatch") and release_batch_len != 0)
-                Binding.freeCellStorageBatch(self.ctx, release_batch_bytes, release_batch[0..release_batch_len]);
+            if (free_cell_storage and @hasDecl(Binding, "freeCellStorageBatch"))
+                release_cache.flushAll(self.ctx);
             self.all = null;
             self.addr_index_built = false;
             self.young_marks_clear = true;
@@ -4109,9 +4187,28 @@ test "sweep releases mixed cell storage through bounded same-size binding batche
 
     try std.testing.expectEqual(@as(usize, 0), heap.live_cells);
     try std.testing.expectEqual(@as(usize, 133), rt.released_cells);
-    try std.testing.expectEqual(@as(usize, 5), rt.release_calls);
-    try std.testing.expectEqual(@as(usize, 1), rt.smallest_batch);
+    // Multi-bucket release cache coalesces the two 65-cell Node runs across
+    // the 3 LargeNodes into 64 + 64 + 2 Node batches + 1 LargeNode batch.
+    try std.testing.expectEqual(@as(usize, 4), rt.release_calls);
+    try std.testing.expectEqual(@as(usize, 2), rt.smallest_batch);
     try std.testing.expectEqual(@as(usize, 64), rt.largest_batch);
+
+    // Interleaved alternating sizes also stay batched instead of flushing per cell.
+    rt.release_calls = 0;
+    rt.released_cells = 0;
+    rt.smallest_batch = std.math.maxInt(usize);
+    rt.largest_batch = 0;
+    for (0..32) |value| {
+        const n = try heap.create(SweepBatchTestRT.Node, .node);
+        n.* = .{ .value = value };
+        const ln = try heap.create(SweepBatchTestRT.LargeNode, .large_node);
+        ln.* = .{};
+    }
+    heap.collect();
+    try std.testing.expectEqual(@as(usize, 64), rt.released_cells);
+    try std.testing.expectEqual(@as(usize, 2), rt.release_calls);
+    try std.testing.expectEqual(@as(usize, 32), rt.smallest_batch);
+    try std.testing.expectEqual(@as(usize, 32), rt.largest_batch);
 }
 
 test "accounting snapshots live and last-full bytes without minor-cycle drift" {
