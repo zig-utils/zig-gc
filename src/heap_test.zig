@@ -6,8 +6,14 @@ const std = @import("std");
 const builtin = @import("builtin");
 const gc = @import("heap.zig");
 const sync = @import("sync.zig");
+const SlabPool = @import("slab_pool.zig").SlabPool;
+const roots_mod = @import("roots.zig");
+const stats_mod = @import("stats.zig");
 
 const Heap = gc.Heap;
+const RootStack = roots_mod.RootStack;
+const RootNode = roots_mod.RootNode;
+const PhaseTracker = stats_mod.PhaseTracker;
 const CollectionPhaseBoundary = gc.CollectionPhaseBoundary;
 const InteriorOwnership = gc.InteriorOwnership;
 const RelocationRecord = gc.RelocationRecord;
@@ -3955,4 +3961,483 @@ test "randomized graph fuzzer matches ground-truth BFS reachability across all G
 
         try heap.verifyHeap();
     }
+}
+
+test "SlabPool implements the full owned-storage contract across minor, full, and compaction cycles" {
+    const a = std.testing.allocator;
+    const SlabRT = struct {
+        pub const Kind = enum { node };
+        const Node = struct {
+            id: u32 = 0,
+            next: ?*Node = null,
+            weak: ?*anyopaque = null,
+        };
+
+        pool: SlabPool,
+        roots: RootStack = .{},
+        finalized: std.ArrayListUnmanaged(u32) = .empty,
+        conservative_words: []const usize = &.{},
+
+        pub fn usesOwnedCellStorage(self: *@This(), total: usize) bool {
+            return self.pool.usesOwnedCellStorage(total);
+        }
+        pub fn ownsCellAllocation(self: *@This(), allocation: *anyopaque) bool {
+            return self.pool.ownsCellAllocation(allocation);
+        }
+        pub fn allCellsUseOwnedStorage(_: *@This()) bool {
+            return true;
+        }
+        pub fn classifyConservativeInterior(self: *@This(), address: usize) InteriorOwnership {
+            return self.pool.classifyConservativeInterior(address);
+        }
+        pub fn allocateCellBatch(self: *@This(), total: usize, out: []*anyopaque) usize {
+            return self.pool.allocateCellBatch(total, out);
+        }
+        pub fn publishCellAllocation(self: *@This(), allocation: *anyopaque, total: usize) void {
+            self.pool.publishCellAllocation(allocation, total);
+        }
+        pub fn publishCellAllocationBatch(self: *@This(), payloads: []*anyopaque, total: usize, payload_offset: usize) void {
+            self.pool.publishCellAllocationBatch(payloads, total, payload_offset);
+        }
+        pub fn unpublishCellAllocation(self: *@This(), allocation: *anyopaque, total: usize) void {
+            self.pool.unpublishCellAllocation(allocation, total);
+        }
+        pub fn freeCellStorageBatch(self: *@This(), total: usize, allocations: []*anyopaque) void {
+            self.pool.freeCellStorageBatch(total, allocations);
+        }
+        pub fn ownedCellIterator(self: *@This()) SlabPool.Iterator {
+            return self.pool.ownedCellIterator();
+        }
+        pub fn canRelocate(_: *@This(), _: *anyopaque, _: Kind) bool {
+            return true;
+        }
+        pub fn relocateRoots(self: *@This(), v: anytype) void {
+            self.roots.relocateRoots(v);
+        }
+        pub fn relocateCell(_: *@This(), cell: *anyopaque, _: Kind, v: anytype) void {
+            const n: *Node = @ptrCast(@alignCast(cell));
+            if (n.next) |next| n.next = @ptrCast(@alignCast(v.resolve(next)));
+            if (n.weak) |w| n.weak = v.resolve(w);
+        }
+        pub fn verifyRelocationRoots(self: *@This(), v: anytype) void {
+            self.roots.verifyRelocationRoots(v);
+        }
+        pub fn verifyRelocationCell(_: *@This(), cell: *anyopaque, _: Kind, v: anytype) void {
+            const n: *Node = @ptrCast(@alignCast(cell));
+            std.debug.assert(!v.moved(cell));
+            if (n.next) |next| std.debug.assert(!v.moved(next));
+            if (n.weak) |w| std.debug.assert(!v.moved(w));
+        }
+        pub fn reserveRelocationCell(self: *@This(), total: usize) ?*anyopaque {
+            return self.pool.reserveRelocationCell(total);
+        }
+        pub fn releaseRelocationReservation(self: *@This(), allocation: *anyopaque, total: usize) void {
+            self.pool.releaseRelocationReservation(allocation, total);
+        }
+        pub fn commitRelocationCell(self: *@This(), old: *anyopaque, new: *anyopaque, total: usize) void {
+            self.pool.commitRelocationCell(old, new, total);
+        }
+        pub fn traceRoots(self: *@This(), v: anytype) void {
+            self.roots.traceRoots(v);
+            v.markConservativeWords(self.conservative_words.ptr, self.conservative_words.len);
+        }
+        pub fn trace(cell: *anyopaque, _: Kind, v: anytype) void {
+            const n: *Node = @ptrCast(@alignCast(cell));
+            v.mark(n.next);
+            v.markWeak(&n.weak);
+        }
+        pub fn finalize(self: *@This(), cell: *anyopaque, _: Kind) void {
+            const n: *Node = @ptrCast(@alignCast(cell));
+            self.finalized.append(std.testing.allocator, n.id) catch {};
+        }
+    };
+
+    var rt = SlabRT{ .pool = SlabPool.init(a) };
+    defer rt.pool.deinit();
+    defer rt.finalized.deinit(a);
+
+    var heap = Heap(SlabRT).init(rt.pool.allocator(), &rt);
+    heap.setAuxAllocator(a);
+    defer heap.deinit();
+    heap.setNurseryEnabled(true);
+
+    // Push a stack-rooted handle and link a child + weak garbage.
+    const root_node = try heap.createInit(SlabRT.Node, .node, .{ .id = 1 });
+    var h_root_storage = RootNode{};
+    var h_root = rt.roots.push(SlabRT.Node, &h_root_storage, root_node);
+    defer h_root.pop();
+
+    const child = try heap.createInit(SlabRT.Node, .node, .{ .id = 2 });
+    const dead = try heap.createInit(SlabRT.Node, .node, .{ .id = 3 });
+    const interior_kept = try heap.createInit(SlabRT.Node, .node, .{ .id = 4 });
+    root_node.next = child;
+    root_node.weak = dead;
+
+    // Wild pointer safety + conservative interior classification.
+    var visitor = Heap(SlabRT).Visitor{ .heap = &heap };
+    try std.testing.expect(visitor.isManaged(root_node));
+    try std.testing.expect(!visitor.isManaged(@ptrFromInt(@as(usize, 0x1000_0000_0000))));
+    const interior_words = [_]usize{ @intFromPtr(interior_kept) + @offsetOf(SlabRT.Node, "id"), 0xdeadbeef };
+    rt.conservative_words = &interior_words;
+
+    // Minor GC reclaims `dead`, clears weak edge, promotes survivors.
+    heap.collectYoung();
+    try std.testing.expectEqual(@as(usize, 3), heap.live_cells);
+    try std.testing.expectEqual(@as(?*anyopaque, null), h_root.get().?.weak);
+    try std.testing.expectEqualSlices(u32, &.{3}, rt.finalized.items);
+    try heap.verifyHeap();
+
+    // Batch allocation spanning >1 chunk then sweeping reclaims extra chunks.
+    var batch: [64]*SlabRT.Node = undefined;
+    for (0..32) |_| {
+        const n = try heap.createBatch(SlabRT.Node, .node, &batch);
+        for (batch[0..n], 0..) |item, i| item.* = .{ .id = @intCast(100 + i) };
+    }
+    try std.testing.expect(rt.pool.activeChunkCount() >= 2);
+    heap.collectYoung();
+    try std.testing.expectEqual(@as(usize, 1), rt.pool.activeChunkCount());
+    try std.testing.expectEqual(@as(usize, 3), heap.live_cells);
+
+    // Full compaction updates RootStack handle in-place via SlabPool relocation hooks!
+    rt.conservative_words = &.{};
+    const before_addr = h_root.get().?;
+    const compacted = heap.collectAndCompact();
+    try std.testing.expectEqual(Heap(SlabRT).CompactionStatus.compacted, compacted.status);
+    try std.testing.expectEqual(@as(usize, 2), compacted.moved_cells);
+    try std.testing.expect(h_root.get().? != before_addr);
+    try std.testing.expectEqual(@as(u32, 1), h_root.get().?.id);
+    try std.testing.expectEqual(@as(u32, 2), h_root.get().?.next.?.id);
+    try std.testing.expectEqual(@as(usize, 1), heap.accounting().full_compactions);
+    try std.testing.expectEqual(@as(usize, 2), heap.accounting().total_compacted_cells);
+    try heap.verifyHeap();
+}
+
+test "isLeafKind skips tracing and relocation rewrites on leaf cells" {
+    const a = std.testing.allocator;
+    const LeafRT = struct {
+        pub const Kind = enum { container, leaf };
+        const Container = struct { slots: [2]?*anyopaque = .{ null, null } };
+        const Leaf = struct { tag: u64 = 0 };
+
+        roots: std.ArrayListUnmanaged(*anyopaque) = .empty,
+        leaf_trace_calls: usize = 0,
+        leaf_relocate_calls: usize = 0,
+        leaf_verify_calls: usize = 0,
+        finalized_leaves: usize = 0,
+
+        pub fn isLeafKind(kind: Kind) bool {
+            return kind == .leaf;
+        }
+        pub fn hasWeakWork(_: *@This()) bool {
+            return false;
+        }
+        pub fn traceRoots(self: *@This(), v: anytype) void {
+            for (self.roots.items) |r| v.markNonNull(r);
+        }
+        pub fn trace(cell: *anyopaque, kind: Kind, v: anytype) void {
+            switch (kind) {
+                .container => {
+                    const c: *Container = @ptrCast(@alignCast(cell));
+                    v.markSlice(&c.slots);
+                },
+                .leaf => {
+                    v.heap.ctx.leaf_trace_calls += 1;
+                },
+            }
+        }
+        pub fn canRelocate(_: *@This(), _: *anyopaque, _: Kind) bool {
+            return true;
+        }
+        pub fn relocateRoots(self: *@This(), v: anytype) void {
+            for (self.roots.items) |*r| r.* = v.resolve(r.*);
+        }
+        pub fn relocateCell(self: *@This(), cell: *anyopaque, kind: Kind, v: anytype) void {
+            switch (kind) {
+                .container => {
+                    const c: *Container = @ptrCast(@alignCast(cell));
+                    for (&c.slots) |*s| if (s.*) |p| {
+                        s.* = v.resolve(p);
+                    };
+                },
+                .leaf => self.leaf_relocate_calls += 1,
+            }
+        }
+        pub fn verifyRelocationRoots(self: *@This(), v: anytype) void {
+            for (self.roots.items) |r| std.debug.assert(!v.moved(r));
+        }
+        pub fn verifyRelocationCell(self: *@This(), cell: *anyopaque, kind: Kind, v: anytype) void {
+            switch (kind) {
+                .container => {
+                    const c: *Container = @ptrCast(@alignCast(cell));
+                    for (c.slots) |s| if (s) |p| std.debug.assert(!v.moved(p));
+                },
+                .leaf => self.leaf_verify_calls += 1,
+            }
+        }
+        pub fn finalize(self: *@This(), _: *anyopaque, kind: Kind) void {
+            if (kind == .leaf) self.finalized_leaves += 1;
+        }
+    };
+
+    var rt = LeafRT{};
+    defer rt.roots.deinit(a);
+
+    var heap = Heap(LeafRT).init(a, &rt);
+    defer heap.deinit();
+
+    const box = try heap.createInit(LeafRT.Container, .container, .{});
+    const live_leaf = try heap.createInit(LeafRT.Leaf, .leaf, .{ .tag = 42 });
+    _ = try heap.createInit(LeafRT.Leaf, .leaf, .{ .tag = 99 }); // garbage leaf
+    box.slots[0] = live_leaf;
+    try rt.roots.append(a, box);
+
+    const compacted = heap.collectAndCompact();
+    try std.testing.expectEqual(Heap(LeafRT).CompactionStatus.compacted, compacted.status);
+    try std.testing.expectEqual(@as(usize, 0), rt.leaf_trace_calls);
+    try std.testing.expectEqual(@as(usize, 0), rt.leaf_relocate_calls);
+    try std.testing.expectEqual(@as(usize, 0), rt.leaf_verify_calls);
+    try std.testing.expectEqual(@as(usize, 1), rt.finalized_leaves);
+    try std.testing.expectEqual(@as(usize, 2), heap.live_cells);
+    const moved_box: *LeafRT.Container = @ptrCast(@alignCast(rt.roots.items[0]));
+    const moved_leaf: *LeafRT.Leaf = @ptrCast(@alignCast(moved_box.slots[0].?));
+    try std.testing.expectEqual(@as(u64, 42), moved_leaf.tag);
+    try heap.verifyHeap();
+}
+
+test "opt-in mark-stack overflow recovery reclaims garbage with zero scratch memory" {
+    const a = std.testing.allocator;
+    var eph_rt = EphRT{ .has_weak_work = false };
+    defer eph_rt.roots.deinit(a);
+    defer eph_rt.finalized.deinit(a);
+    var zero_aux = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    var eph_heap = Heap(EphRT).init(a, &eph_rt);
+    eph_heap.setAuxAllocator(zero_aux.allocator());
+    eph_heap.setMarkOverflowRecoveryEnabled(true);
+    defer eph_heap.deinit();
+
+    var eprev: ?*EphRT.Node = null;
+    for (0..20) |i| {
+        const n = try eph_heap.createInit(EphRT.Node, .node, .{ .id = @intCast(i + 1), .strong = eprev });
+        eprev = n;
+    }
+    try eph_rt.roots.append(a, eprev.?);
+    for (0..10) |i| {
+        _ = try eph_heap.createInit(EphRT.Node, .node, .{ .id = @intCast(100 + i) });
+    }
+
+    eph_heap.collect();
+    try std.testing.expect(zero_aux.has_induced_failure);
+    try std.testing.expect(!eph_heap.markWorkPublicationFailed());
+    try std.testing.expectEqual(@as(usize, 20), eph_heap.live_cells);
+    try std.testing.expectEqual(@as(usize, 10), eph_rt.finalized.items.len);
+    try eph_heap.verifyHeap();
+}
+
+test "incremental sweep reclaims in bounded steps while mutators allocate fresh cells" {
+    const a = std.testing.allocator;
+    var rt = TestRT{};
+    defer rt.roots.deinit(a);
+    defer rt.finalized.deinit(a);
+
+    var heap = Heap(TestRT).init(a, &rt);
+    defer heap.deinit();
+    heap.setNurseryEnabled(true);
+
+    const survivor = try heap.createInit(TestRT.Node, .node, .{ .id = 1 });
+    try rt.roots.append(a, survivor);
+    for (0..12) |i| {
+        _ = try heap.createInit(TestRT.Node, .node, .{ .id = @intCast(10 + i) });
+    }
+
+    heap.startMarking();
+    while (!heap.markStep(2)) {}
+    heap.finishMarkingIncrementalSweep();
+    try std.testing.expect(heap.isSweeping());
+    try std.testing.expectEqual(@as(usize, 0), rt.after_sweep_calls);
+
+    // Allocate fresh young cells mid-sweep and advance sweep in small steps.
+    var steps: usize = 0;
+    var born_mid_sweep: ?*TestRT.Node = null;
+    while (!heap.sweepStep(3)) : (steps += 1) {
+        if (steps == 1) {
+            born_mid_sweep = try heap.createInit(TestRT.Node, .node, .{ .id = 99 });
+            try rt.roots.append(a, born_mid_sweep.?);
+        }
+    }
+    try std.testing.expect(steps >= 2);
+    try std.testing.expect(!heap.isSweeping());
+    try std.testing.expectEqual(@as(usize, 1), rt.after_sweep_calls);
+    try std.testing.expectEqual(@as(usize, 12), rt.finalized.items.len);
+    try std.testing.expectEqual(@as(usize, 2), heap.live_cells);
+    try std.testing.expectEqual(@as(usize, 1), heap.young_cells);
+    try heap.verifyHeap();
+}
+
+test "parallel STW marking fans out across worker threads with exact reachability" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+
+    const a = std.testing.allocator;
+    var rt = TestRT{};
+    defer rt.roots.deinit(a);
+    defer rt.finalized.deinit(a);
+
+    var heap = Heap(TestRT).init(a, &rt);
+    heap.setAuxAllocator(std.heap.page_allocator);
+    heap.setMarkThreads(4);
+    defer heap.deinit();
+
+    // Build 16 independent chains of 100 nodes (= 1600 live) + 400 garbage nodes.
+    const chains = 16;
+    const depth = 100;
+    const garbage = 400;
+    var first_dead: ?*TestRT.Node = null;
+    for (0..garbage) |i| {
+        const g = try heap.createInit(TestRT.Node, .node, .{ .id = @intCast(10_000 + i) });
+        if (i == 0) first_dead = g;
+    }
+    for (0..chains) |c| {
+        var prev: ?*TestRT.Node = null;
+        for (0..depth) |d| {
+            const n = try heap.createInit(TestRT.Node, .node, .{
+                .id = @intCast(c * 1000 + d),
+                .strong = prev,
+                .weak = if (d == 0) first_dead else null,
+            });
+            prev = n;
+        }
+        try rt.roots.append(a, prev.?);
+    }
+
+    heap.collect();
+    try std.testing.expectEqual(@as(usize, chains * depth), heap.live_cells);
+    try std.testing.expectEqual(@as(usize, garbage), rt.finalized.items.len);
+    // Every weak edge pointing at `first_dead` was cleared.
+    for (rt.roots.items) |head| {
+        var cur: ?*TestRT.Node = head;
+        while (cur) |n| : (cur = n.strong) {
+            try std.testing.expectEqual(@as(?*anyopaque, null), n.weak);
+        }
+    }
+    try heap.verifyHeap();
+}
+
+test "PhaseTracker, findRetainingPath, memoryOverhead, setNurseryMaxBytes, and lifetime telemetry" {
+    const a = std.testing.allocator;
+    const Clock = struct {
+        var tick: u64 = 1_000;
+        fn now() u64 {
+            tick += 250;
+            return tick;
+        }
+    };
+    const DiagRT = struct {
+        pub const Kind = enum { node };
+        const Node = struct {
+            id: u32,
+            a: ?*Node = null,
+            b: ?*Node = null,
+        };
+
+        roots: std.ArrayListUnmanaged(*Node) = .empty,
+        tracker: PhaseTracker = PhaseTracker.init(Clock.now),
+
+        pub fn hasWeakWork(_: *@This()) bool {
+            return false;
+        }
+        pub fn collectionPhaseBoundary(self: *@This(), boundary: CollectionPhaseBoundary) void {
+            self.tracker.record(boundary);
+        }
+        pub fn traceRoots(self: *@This(), v: anytype) void {
+            for (self.roots.items) |r| v.mark(r);
+        }
+        pub fn trace(cell: *anyopaque, _: Kind, v: anytype) void {
+            const n: *Node = @ptrCast(@alignCast(cell));
+            v.mark(n.a);
+            v.mark(n.b);
+        }
+        pub fn finalize(_: *@This(), _: *anyopaque, _: Kind) void {}
+    };
+
+    var rt = DiagRT{};
+    defer rt.roots.deinit(a);
+    var heap = Heap(DiagRT).init(a, &rt);
+    defer heap.deinit();
+
+    // Graph: root -> mid1 -> mid2 -> target, AND shortcut root -> target2, root -> short -> target
+    const target = try heap.createInit(DiagRT.Node, .node, .{ .id = 5 });
+    const mid2 = try heap.createInit(DiagRT.Node, .node, .{ .id = 4, .a = target });
+    const mid1 = try heap.createInit(DiagRT.Node, .node, .{ .id = 3, .a = mid2 });
+    const short = try heap.createInit(DiagRT.Node, .node, .{ .id = 2, .a = target });
+    const root = try heap.createInit(DiagRT.Node, .node, .{ .id = 1, .a = mid1, .b = short });
+    const orphan = try heap.createInit(DiagRT.Node, .node, .{ .id = 99 });
+    try rt.roots.append(a, root);
+
+    // Shortest path must be [root(1), short(2), target(5)] (length 3, not 4!).
+    const path = (try heap.findRetainingPath(a, target)).?;
+    defer a.free(path);
+    try std.testing.expectEqual(@as(usize, 3), path.len);
+    try std.testing.expectEqual(@as(*anyopaque, root), path[0].payload);
+    try std.testing.expectEqual(@as(*anyopaque, short), path[1].payload);
+    try std.testing.expectEqual(@as(*anyopaque, target), path[2].payload);
+    try std.testing.expectEqual(@as(?[]Heap(DiagRT).CellEntry, null), try heap.findRetainingPath(a, orphan));
+
+    // memoryOverhead + setNurseryMaxBytes + PhaseTracker + lifetime accounting.
+    heap.setNurseryMinimumBytes(64 * 1024);
+    heap.setNurseryMaxBytes(256 * 1024);
+    try std.testing.expect(heap.nextNurseryThreshold(1024 * 1024, 512 * 1024) <= 256 * 1024);
+
+    const overhead = heap.memoryOverhead();
+    try std.testing.expectEqual(@as(usize, 6 * Heap(DiagRT).cell_header_size), overhead.header_bytes);
+    try std.testing.expect(overhead.total_bytes >= overhead.header_bytes);
+
+    heap.collect();
+    const stats = heap.accounting();
+    try std.testing.expectEqual(@as(usize, 6), stats.total_allocated_cells);
+    try std.testing.expectEqual(@as(usize, 1), stats.total_reclaimed_cells);
+    try std.testing.expectEqual(@as(usize, 6), stats.peak_live_cells);
+    try std.testing.expectEqual(@as(usize, 5), stats.live_cells);
+
+    const prof = rt.tracker.snapshot();
+    try std.testing.expectEqual(@as(usize, 1), prof.full_count);
+    try std.testing.expect(prof.full_prepare_ns > 0);
+    try std.testing.expect(prof.full_trace_ns > 0);
+    try std.testing.expect(prof.full_sweep_ns > 0);
+    try std.testing.expect(prof.max_pause_ns > 0);
+    try heap.verifyHeap();
+}
+
+test "remembered_targets retires promoting targets on first minor and old weak owners retire cards" {
+    const a = std.testing.allocator;
+    var rt = TestRT{};
+    defer rt.roots.deinit(a);
+    defer rt.finalized.deinit(a);
+
+    var heap = Heap(TestRT).init(a, &rt);
+    defer heap.deinit();
+    heap.setNurseryTenuringAge(1);
+    heap.setNurseryEnabled(true);
+
+    // Child-only barrier on a young cell with tenuring_age=1: after the first
+    // minor GC promotes it, remembered_targets must ALREADY be empty!
+    const child = try heap.createInit(TestRT.Node, .node, .{ .id = 1 });
+    heap.writeBarrier(child);
+    try std.testing.expectEqual(@as(usize, 1), heap.remembered_targets.items.len);
+    heap.collectYoung();
+    try std.testing.expectEqual(@as(usize, 0), heap.remembered_targets.items.len);
+    try heap.verifyHeap();
+
+    // Non-owned binding with tenuring_age=3: an old cell with a weak pointer
+    // to another OLD cell must retire its owner card immediately!
+    heap.setNurseryTenuringAge(3);
+    const old_a = try heap.createInit(TestRT.Node, .node, .{ .id = 2 });
+    const old_b = try heap.createInit(TestRT.Node, .node, .{ .id = 3 });
+    try rt.roots.appendSlice(a, &.{ old_a, old_b });
+    heap.collect(); // both are now old
+    old_a.weak = old_b;
+    heap.writeBarrierWeak(old_a);
+    try std.testing.expectEqual(@as(usize, 1), heap.remembered_owners.items.len);
+    _ = try heap.createInit(TestRT.Node, .node, .{ .id = 4 }); // trigger minor work
+    heap.collectYoung();
+    try std.testing.expectEqual(@as(usize, 0), heap.remembered_owners.items.len);
+    try heap.verifyHeap();
 }
