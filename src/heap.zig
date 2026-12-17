@@ -44,6 +44,8 @@
 //!   fn reserveRelocationCell(ctx: *B, total: usize) ?*anyopaque;
 //!   fn releaseRelocationReservation(ctx: *B, allocation: *anyopaque, total: usize) void;
 //!   fn commitRelocationCell(ctx: *B, old: *anyopaque, new: *anyopaque, total: usize) void;
+//!   fn commitRelocationBatch(ctx: *B, total: usize, old: []*anyopaque, new: []*anyopaque) void;
+//!   const free_batch_unpublishes = true; // optional: `freeCellStorageBatch` clears live ownership
 //!   fn collectionPhaseBoundary(ctx: *B, boundary: CollectionPhaseBoundary) void;
 //!
 //! Inside trace/traceRoots the binding calls `v.mark(ptr)` for each strong
@@ -496,6 +498,7 @@ pub fn Heap(comptime Binding: type) type {
         minor_survivors_complete: bool = true,
         minor_retired_owners: std.ArrayListUnmanaged(*Header) = .empty,
         minor_had_remembered_targets: bool = false,
+        relocation_records: std.ArrayListUnmanaged(RelocationRecordType) = .empty,
         collection_kind: CollectionKind = .full,
         remembered_owners: std.ArrayListUnmanaged(*Header) = .empty,
         remembered_targets: std.ArrayListUnmanaged(*Header) = .empty,
@@ -666,6 +669,58 @@ pub fn Heap(comptime Binding: type) type {
                 for (&self.buckets) |*bucket| {
                     if (bucket.len != 0) {
                         Binding.freeCellStorageBatch(ctx, bucket.bytes, bucket.items[0..bucket.len]);
+                        bucket.len = 0;
+                    }
+                }
+            }
+        };
+
+        const CommitBatchCache = struct {
+            const bucket_count = 4;
+            const bucket_capacity = 64;
+            const Bucket = struct {
+                bytes: usize = 0,
+                len: usize = 0,
+                old_items: [bucket_capacity]*anyopaque = undefined,
+                new_items: [bucket_capacity]*anyopaque = undefined,
+            };
+
+            buckets: [bucket_count]Bucket = @splat(.{}),
+
+            fn push(self: *@This(), ctx: *Binding, total: usize, old_alloc: *anyopaque, new_alloc: *anyopaque) void {
+                var empty_idx: ?usize = null;
+                var fullest_idx: usize = 0;
+                for (&self.buckets, 0..) |*bucket, i| {
+                    if (bucket.len != 0 and bucket.bytes == total) {
+                        bucket.old_items[bucket.len] = old_alloc;
+                        bucket.new_items[bucket.len] = new_alloc;
+                        bucket.len += 1;
+                        if (bucket.len == bucket_capacity) {
+                            Binding.commitRelocationBatch(ctx, bucket.bytes, &bucket.old_items, &bucket.new_items);
+                            bucket.len = 0;
+                        }
+                        return;
+                    }
+                    if (bucket.len == 0 and empty_idx == null) empty_idx = i;
+                    if (bucket.len > self.buckets[fullest_idx].len) fullest_idx = i;
+                }
+                const target_idx = empty_idx orelse blk: {
+                    const victim = &self.buckets[fullest_idx];
+                    Binding.commitRelocationBatch(ctx, victim.bytes, victim.old_items[0..victim.len], victim.new_items[0..victim.len]);
+                    victim.len = 0;
+                    break :blk fullest_idx;
+                };
+                const bucket = &self.buckets[target_idx];
+                bucket.bytes = total;
+                bucket.old_items[0] = old_alloc;
+                bucket.new_items[0] = new_alloc;
+                bucket.len = 1;
+            }
+
+            fn flushAll(self: *@This(), ctx: *Binding) void {
+                for (&self.buckets) |*bucket| {
+                    if (bucket.len != 0) {
+                        Binding.commitRelocationBatch(ctx, bucket.bytes, bucket.old_items[0..bucket.len], bucket.new_items[0..bucket.len]);
                         bucket.len = 0;
                     }
                 }
@@ -994,6 +1049,7 @@ pub fn Heap(comptime Binding: type) type {
             std.debug.assert(self.weak_containers.capacity == 0);
             std.debug.assert(self.minor_survivors.capacity == 0);
             std.debug.assert(self.minor_retired_owners.capacity == 0);
+            std.debug.assert(self.relocation_records.capacity == 0);
             std.debug.assert(self.barrier_buf.capacity == 0);
             std.debug.assert(self.born_concurrent.capacity == 0);
             std.debug.assert(self.deferred_trace.capacity == 0);
@@ -1454,7 +1510,8 @@ pub fn Heap(comptime Binding: type) type {
                 self.born_concurrent.capacity +|
                 self.deferred_trace.capacity +|
                 self.minor_survivors.capacity +|
-                self.minor_retired_owners.capacity) *| @sizeOf(*Header);
+                self.minor_retired_owners.capacity) *| @sizeOf(*Header) +|
+                (self.relocation_records.capacity *| @sizeOf(RelocationRecordType));
             const shard_bytes = @sizeOf(@TypeOf(self.publication_shards));
             const total_bytes = header_bytes +| mark_stack_bytes +| weak_scratch_bytes +|
                 remembered_bytes +| payload_index_bytes +| addr_index_bytes +|
@@ -3975,10 +4032,11 @@ pub fn Heap(comptime Binding: type) type {
             };
             if (candidate_bound == 0) return .{ .status = .no_candidates };
 
-            var records: std.ArrayListUnmanaged(RelocationRecordType) = .empty;
-            defer records.deinit(self.aux);
-            records.ensureTotalCapacity(self.aux, candidate_bound) catch
+            self.relocation_records.clearRetainingCapacity();
+            defer self.relocation_records.clearRetainingCapacity();
+            self.relocation_records.ensureTotalCapacity(self.aux, candidate_bound) catch
                 return .{ .status = .out_of_memory };
+            const records = &self.relocation_records;
 
             // Only allocate a hash forwarding map when post-commit verification
             // hooks are compiled in (they inspect addresses AFTER old headers
@@ -3999,7 +4057,7 @@ pub fn Heap(comptime Binding: type) type {
             var max_old: usize = 0;
             if (selection == .minor_survivor and self.minor_survivors_complete) {
                 for (self.minor_survivors.items) |old_header| {
-                    if (!self.selectRelocationCandidate(selection, old_header, &records, fwd_ptr, &min_old, &max_old, &moved_bytes)) {
+                    if (!self.selectRelocationCandidate(selection, old_header, records, fwd_ptr, &min_old, &max_old, &moved_bytes)) {
                         for (records.items) |record|
                             self.releaseRelocationReservation(headerOf(record.new_payload), header_stride + @as(usize, record.size));
                         return .{ .status = .out_of_memory };
@@ -4008,7 +4066,7 @@ pub fn Heap(comptime Binding: type) type {
             } else {
                 var cells = self.cellIterator();
                 while (cells.next()) |old_header| {
-                    if (!self.selectRelocationCandidate(selection, old_header, &records, fwd_ptr, &min_old, &max_old, &moved_bytes)) {
+                    if (!self.selectRelocationCandidate(selection, old_header, records, fwd_ptr, &min_old, &max_old, &moved_bytes)) {
                         for (records.items) |record|
                             self.releaseRelocationReservation(headerOf(record.new_payload), header_stride + @as(usize, record.size));
                         return .{ .status = .out_of_memory };
@@ -4032,6 +4090,9 @@ pub fn Heap(comptime Binding: type) type {
                 };
             }
 
+            const owned_enumeration = self.bindingEnumeratesOwnedCells();
+            const all_moved_intrusive = selection == .binding and !owned_enumeration and records.items.len == self.live_cells;
+
             for (records.items, 0..) |*record, i| {
                 if (i + 2 < records.items.len) {
                     @prefetch(headerOf(records.items[i + 2].old_payload), .{ .rw = .read, .locality = 0 });
@@ -4043,6 +4104,15 @@ pub fn Heap(comptime Binding: type) type {
                 const old_bytes: [*]const u8 = @ptrCast(old_header);
                 const new_bytes: [*]u8 = @ptrCast(new_header);
                 @memcpy(new_bytes[0..total], old_bytes[0..total]);
+                // When every intrusive cell moves, `records` is in exact `all`
+                // order — link `new_header.next` right here while hot in L1 so
+                // we skip the entire `repairHeaderList(&self.all)` pass!
+                if (all_moved_intrusive) {
+                    new_header.next = if (i + 1 < records.items.len)
+                        headerOf(records.items[i + 1].new_payload)
+                    else
+                        null;
+                }
                 // Stamp O(1) in-header forwarding pointer on old_header after
                 // copying the real `magic`/`stable_id` to `new_header`.
                 // `old_header.next` and `old_header.flags` remain untouched.
@@ -4104,13 +4174,15 @@ pub fn Heap(comptime Binding: type) type {
                 }
             }
             if (selection == .minor_survivor) self.rewriteRememberedAfterRelocation(&visitor);
-            for (records.items) |*record| record.state = .rewritten;
 
             // Repair the intrusive list(s) before freeing any old header.
-            if (selection == .minor_survivor)
-                repairHeaderList(&self.all, &visitor, true)
-            else
+            if (all_moved_intrusive) {
+                self.all = headerOf(records.items[0].new_payload);
+            } else if (selection == .minor_survivor) {
+                repairHeaderList(&self.all, &visitor, true);
+            } else {
                 repairHeaderList(&self.all, &visitor, false);
+            }
             repairHeaderList(&self.young_all, &visitor, false);
 
             if (selection == .minor_survivor and self.minor_survivors_complete) {
@@ -4124,6 +4196,8 @@ pub fn Heap(comptime Binding: type) type {
                 self.minor_survivors.clearRetainingCapacity();
             }
 
+            var commit_cache: if (@hasDecl(Binding, "commitRelocationBatch")) CommitBatchCache else void =
+                if (@hasDecl(Binding, "commitRelocationBatch")) .{} else {};
             for (records.items, 0..) |record, i| {
                 if (i + 2 < records.items.len) {
                     @prefetch(headerOf(records.items[i + 2].old_payload), .{ .rw = .write, .locality = 0 });
@@ -4133,13 +4207,19 @@ pub fn Heap(comptime Binding: type) type {
                 const total = header_stride + @as(usize, record.size);
                 self.unindexPayloadLocked(old_header);
                 self.indexPayloadLocked(new_header);
+                if (selection == .minor_survivor)
+                    headerFlagClearPlain(new_header, header_minor_survivor);
                 // The old liveness witness disappears only after roots, edges,
                 // and the generic list/index all point at the destination.
                 old_header.magic = 0;
-                self.commitRelocationCell(old_header, new_header, total);
-                if (selection == .minor_survivor)
-                    headerFlagClearPlain(new_header, header_minor_survivor);
+                if (@hasDecl(Binding, "commitRelocationBatch")) {
+                    commit_cache.push(self.ctx, total, old_header, new_header);
+                } else {
+                    self.commitRelocationCell(old_header, new_header, total);
+                }
             }
+            if (@hasDecl(Binding, "commitRelocationBatch"))
+                commit_cache.flushAll(self.ctx);
             if (comptime relocation_verify_hooks == 2) {
                 // Old headers have now been freed; use the hash-backed visitor
                 // so verification never dereferences reclaimed storage.
@@ -5279,6 +5359,7 @@ pub fn Heap(comptime Binding: type) type {
             self.trimEmptyScratchList(*Header, &self.barrier_buf);
             self.trimEmptyScratchList(*Header, &self.born_concurrent);
             self.trimEmptyScratchList(*Header, &self.deferred_trace);
+            self.trimEmptyScratchList(RelocationRecordType, &self.relocation_records);
             if (self.mark_pool) |pool| {
                 self.trimEmptyScratchList(*Header, &pool.shared_stack);
                 for (pool.workers[0..pool.worker_count]) |*entry| {
@@ -5336,6 +5417,7 @@ pub fn Heap(comptime Binding: type) type {
             self.weak_containers.deinit(self.aux);
             self.minor_survivors.deinit(self.aux);
             self.minor_retired_owners.deinit(self.aux);
+            self.relocation_records.deinit(self.aux);
             self.addr_index.deinit(self.aux);
             self.barrier_buf.deinit(self.aux);
             self.born_concurrent.deinit(self.aux);

@@ -723,6 +723,128 @@ pub const SlabPool = struct {
         self.backing.free(raw[0..total]);
     }
 
+    /// Batched relocation commit: publishes `new_allocs` and releases `old_allocs`
+    /// under a single size-class lock with word-coalesced `live_bitmap` updates.
+    pub fn commitRelocationBatch(
+        self: *SlabPool,
+        total: usize,
+        old_allocs: []*anyopaque,
+        new_allocs: []*anyopaque,
+    ) void {
+        std.debug.assert(old_allocs.len == new_allocs.len);
+        if (old_allocs.len == 0) return;
+        const class_index = sizeClassIndex(total) orelse {
+            sync.spinLockAcquire(&self.registry_lock);
+            for (new_allocs) |new| {
+                if (self.large_allocs.getPtr(@intFromPtr(new))) |entry| entry.live = true;
+            }
+            for (old_allocs) |old| {
+                _ = self.large_allocs.remove(@intFromPtr(old));
+            }
+            sync.spinLockRelease(&self.registry_lock);
+            for (old_allocs) |old| {
+                const raw: [*]align(16) u8 = @ptrCast(@alignCast(old));
+                self.backing.free(raw[0..total]);
+            }
+            return;
+        };
+
+        sync.spinLockAcquire(&self.class_locks[class_index].state);
+        defer sync.spinLockRelease(&self.class_locks[class_index].state);
+
+        // Pass 1: publish all new destinations with word-coalesced `fetchOr`.
+        {
+            var cached_base: usize = 0;
+            var cached_chunk: ?*Chunk = null;
+            var pending_chunk: ?*Chunk = null;
+            var pending_word: usize = 0;
+            var pending_mask: BitmapWord = 0;
+            for (new_allocs) |new| {
+                const addr = @intFromPtr(new);
+                const base = addr & ~chunk_mask;
+                const chunk = if (base == cached_base and cached_chunk != null)
+                    cached_chunk.?
+                else blk: {
+                    sync.spinLockAcquire(&self.registry_lock);
+                    const found = self.chunk_map.get(base);
+                    sync.spinLockRelease(&self.registry_lock);
+                    cached_base = base;
+                    cached_chunk = found;
+                    break :blk found orelse continue;
+                };
+                const index = chunk.slotIndexOfExact(addr) orelse continue;
+                const w = index >> bitmap_shift;
+                const bit: BitShift = @intCast(index & bitmap_mask);
+                const mask = @as(BitmapWord, 1) << bit;
+                if (pending_chunk == chunk and pending_word == w) {
+                    pending_mask |= mask;
+                } else {
+                    if (pending_chunk) |pc|
+                        _ = pc.live_bitmap[pending_word].fetchOr(pending_mask, .release);
+                    pending_chunk = chunk;
+                    pending_word = w;
+                    pending_mask = mask;
+                }
+            }
+            if (pending_chunk) |pc|
+                _ = pc.live_bitmap[pending_word].fetchOr(pending_mask, .release);
+        }
+
+        // Pass 2: release all old slots with word-coalesced `fetchAnd` & chunk reclamation.
+        {
+            var cached_base: usize = 0;
+            var cached_chunk: ?*Chunk = null;
+            var pending_chunk: ?*Chunk = null;
+            var pending_word: usize = 0;
+            var pending_mask: BitmapWord = 0;
+            var pending_count: u16 = 0;
+            for (old_allocs) |old| {
+                const addr = @intFromPtr(old);
+                const base = addr & ~chunk_mask;
+                const chunk_opt = if (base == cached_base and cached_chunk != null)
+                    cached_chunk
+                else blk: {
+                    sync.spinLockAcquire(&self.registry_lock);
+                    const found = self.chunk_map.get(base);
+                    sync.spinLockRelease(&self.registry_lock);
+                    cached_base = base;
+                    cached_chunk = found;
+                    break :blk found;
+                };
+                if (chunk_opt) |chunk| {
+                    const index = chunk.slotIndexOfExact(addr) orelse unreachable;
+                    const w = index >> bitmap_shift;
+                    const bit: BitShift = @intCast(index & bitmap_mask);
+                    const mask = @as(BitmapWord, 1) << bit;
+                    if (pending_chunk == chunk and pending_word == w) {
+                        std.debug.assert((pending_mask & mask) == 0);
+                        pending_mask |= mask;
+                        pending_count += 1;
+                    } else {
+                        if (pending_chunk) |pc| {
+                            if (self.flushReleasedWordClassLocked(class_index, pc, pending_word, pending_mask, pending_count)) {
+                                if (cached_chunk == pc) {
+                                    cached_base = 0;
+                                    cached_chunk = null;
+                                }
+                            }
+                        }
+                        pending_chunk = chunk;
+                        pending_word = w;
+                        pending_mask = mask;
+                        pending_count = 1;
+                    }
+                } else {
+                    const raw: [*]align(16) u8 = @ptrCast(@alignCast(old));
+                    self.backing.free(raw[0..total]);
+                }
+            }
+            if (pending_chunk) |pc| {
+                _ = self.flushReleasedWordClassLocked(class_index, pc, pending_word, pending_mask, pending_count);
+            }
+        }
+    }
+
     /// Release all completely empty chunks (including the last warm chunk per
     /// size class) back to the backing allocator. Call at quiescent boundaries
     /// or on memory pressure.
