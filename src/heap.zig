@@ -205,6 +205,10 @@ pub fn Heap(comptime Binding: type) type {
         /// Transient per-cycle dedup bit for `weak_containers` so a cell
         /// traced twice (e.g. via `deferToFinish`) is queued only once.
         const header_weak_queued: u8 = 1 << 6;
+        /// Opt-in mark-stack overflow bit: set when `mark_overflow_recovery`
+        /// is enabled and `mark_stack` cannot grow, allowing marking to finish
+        /// by scanning overflowed headers without allocating scratch memory.
+        const header_overflow: u8 = 1 << 7;
         pub const Header = struct {
             magic: u64,
             stable_id: StableCellId,
@@ -473,6 +477,11 @@ pub fn Heap(comptime Binding: type) type {
         /// so any append failure makes the current closure incomplete; every
         /// sweep boundary checks this flag and aborts without freeing cells.
         mark_work_failed: std.atomic.Value(bool) = .init(false),
+        /// When true, mark-stack OOMs fall back to in-header `header_overflow`
+        /// rescanning instead of aborting the cycle, enabling reclamation even
+        /// under complete memory exhaustion.
+        mark_overflow_recovery: bool = false,
+        mark_overflow: std.atomic.Value(bool) = .init(false),
         /// True during a *concurrent* mark (M3): the marker runs on its own
         /// thread while mutators keep executing. The mark-claim then uses an
         /// atomic compare-and-set on the cell's mark bit (so marker and mutator
@@ -619,6 +628,14 @@ pub fn Heap(comptime Binding: type) type {
                         return;
                     }
                     v.heap.mark_stack.append(v.heap.aux, h) catch {
+                        if (v.heap.mark_overflow_recovery) {
+                            if (comptime mode == .full_concurrent or mode == .dynamic)
+                                headerFlagStore(h, header_overflow, true, .release)
+                            else
+                                headerFlagSetPlain(h, header_overflow);
+                            v.heap.mark_overflow.store(true, .release);
+                            return;
+                        }
                         v.oom = true;
                         v.heap.noteMarkWorkFailure();
                     };
@@ -911,6 +928,15 @@ pub fn Heap(comptime Binding: type) type {
         /// (and do not use owned slab storage) can disable this to eliminate
         /// per-allocation hash set overhead. Any tolerant query still falls
         /// back safely to `headerForPayloadSlowLocked`.
+        /// Enable or disable zero-OOM mark-stack overflow recovery. When enabled,
+        /// failing to grow `mark_stack` marks overflowing cells in their header
+        /// and rescans them once the stack drains, allowing collection to free
+        /// memory even when scratch allocation fails completely.
+        pub fn setMarkOverflowRecoveryEnabled(self: *Self, enabled: bool) void {
+            std.debug.assert(!self.marking.load(.acquire));
+            self.mark_overflow_recovery = enabled;
+        }
+
         pub fn setPayloadIndexEnabled(self: *Self, enabled: bool) void {
             std.debug.assert(!self.marking.load(.acquire));
             if (self.syncAllocMetadata()) self.lockAlloc();
@@ -1185,7 +1211,7 @@ pub fn Heap(comptime Binding: type) type {
             var seen_remembered_targets: usize = 0;
             var seen_old = false;
             var prev_young_age: u8 = 0;
-            const transient_mask = header_minor_survivor | header_young_edge | header_weak_queued;
+            const transient_mask = header_minor_survivor | header_young_edge | header_weak_queued | header_overflow;
             var it = self.cellIterator();
             while (it.next()) |h| {
                 if (h.magic != header_magic) return error.BadMagic;
@@ -2242,6 +2268,42 @@ pub fn Heap(comptime Binding: type) type {
 
         inline fn beginMarkAttempt(self: *Self) void {
             self.mark_work_failed.store(false, .release);
+            self.mark_overflow.store(false, .release);
+        }
+
+        fn drainMarkOverflow(self: *Self, v: anytype, comptime minor: bool) void {
+            while (self.mark_overflow.swap(false, .acq_rel)) {
+                if (minor) {
+                    const owned_enumeration = self.bindingEnumeratesOwnedCells();
+                    var cursor = if (owned_enumeration) self.young_all else self.all;
+                    while (cursor) |h| : (cursor = h.next) {
+                        if (!headerFlagLoad(h, header_young, .monotonic)) break;
+                        if ((h.flags & header_overflow) != 0) {
+                            headerFlagClearPlain(h, header_overflow);
+                            self.noteWeakContainer(h);
+                            traceMinorCell(v, h);
+                        }
+                    }
+                } else {
+                    var it = self.cellIterator();
+                    while (it.next()) |h| {
+                        if (headerFlagLoad(h, header_overflow, .acquire)) {
+                            if (self.parallel or self.concurrent.load(.acquire))
+                                headerFlagStore(h, header_overflow, false, .release)
+                            else
+                                headerFlagClearPlain(h, header_overflow);
+                            self.noteWeakContainer(h);
+                            Binding.trace(payloadOf(h), h.kind, v);
+                        }
+                    }
+                }
+                while (self.mark_stack.pop()) |h| {
+                    if (self.mark_stack.items.len != 0)
+                        @prefetch(self.mark_stack.items[self.mark_stack.items.len - 1], .{ .rw = .read, .locality = 1 });
+                    self.noteWeakContainer(h);
+                    if (minor) traceMinorCell(v, h) else Binding.trace(payloadOf(h), h.kind, v);
+                }
+            }
         }
 
         pub fn markWorkPublicationFailed(self: *const Self) bool {
@@ -2380,8 +2442,12 @@ pub fn Heap(comptime Binding: type) type {
             self.mark_stack.clearRetainingCapacity();
             self.weak_containers.clearRetainingCapacity();
             // Reserve the mark stack to the live-cell count up front — the grey
-            // set can never exceed it (each cell is greyed at most once).
-            self.mark_stack.ensureTotalCapacity(self.aux, self.live_cells) catch self.noteMarkWorkFailure();
+            // set can never exceed it (each cell is greyed at most once). When
+            // overflow recovery is enabled, an OOM here is non-fatal and falls
+            // back to in-header overflow rescanning.
+            self.mark_stack.ensureTotalCapacity(self.aux, self.live_cells) catch {
+                if (!self.mark_overflow_recovery) self.noteMarkWorkFailure();
+            };
             self.lockWeak();
             self.weak_slots.clearRetainingCapacity();
             self.weak_atomic_slots.clearRetainingCapacity();
@@ -2411,9 +2477,12 @@ pub fn Heap(comptime Binding: type) type {
                 self.noteWeakContainer(h);
                 Binding.trace(payloadOf(h), h.kind, &v);
                 n += 1;
-                if (budget != 0 and n >= budget) return self.mark_stack.items.len == 0;
+                if (budget != 0 and n >= budget) return self.mark_stack.items.len == 0 and !self.mark_overflow.load(.acquire);
             }
-            return true;
+            if (budget == 0 and self.mark_overflow.load(.acquire)) {
+                self.drainMarkOverflow(&v, false);
+            }
+            return self.mark_stack.items.len == 0 and !self.mark_overflow.load(.acquire);
         }
 
         /// Finish an incremental mark (stop-the-world tail): re-scan the roots,
@@ -2439,6 +2508,7 @@ pub fn Heap(comptime Binding: type) type {
                     Binding.trace(payloadOf(h), h.kind, &v);
                 }
             }
+            if (self.mark_overflow.load(.acquire)) self.drainMarkOverflow(&v, false);
             if (self.markWorkPublicationFailed()) {
                 self.abortMarkAttempt();
                 return;
@@ -2779,7 +2849,9 @@ pub fn Heap(comptime Binding: type) type {
             self.marked_count = 0;
             self.mark_stack.clearRetainingCapacity();
             self.weak_containers.clearRetainingCapacity();
-            self.mark_stack.ensureTotalCapacity(self.aux, self.young_cells) catch self.noteMarkWorkFailure();
+            self.mark_stack.ensureTotalCapacity(self.aux, self.young_cells) catch {
+                if (!self.mark_overflow_recovery) self.noteMarkWorkFailure();
+            };
             self.lockWeak();
             self.weak_slots.clearRetainingCapacity();
             self.weak_atomic_slots.clearRetainingCapacity();
@@ -2828,6 +2900,7 @@ pub fn Heap(comptime Binding: type) type {
                 self.noteWeakContainer(h);
                 traceMinorCell(&v, h);
             }
+            if (self.mark_overflow.load(.acquire)) self.drainMarkOverflow(&v, true);
             if (self.markWorkPublicationFailed()) {
                 self.abortMarkAttempt();
                 return .{ .status = .out_of_memory };
@@ -3279,6 +3352,13 @@ pub fn Heap(comptime Binding: type) type {
             self.born_concurrent.clearRetainingCapacity();
             self.aborted_collections += 1;
             self.unlockAlloc();
+            if (self.mark_overflow.swap(false, .acq_rel)) {
+                var oit = self.cellIterator();
+                while (oit.next()) |h| {
+                    if (headerFlagLoad(h, header_overflow, .acquire))
+                        headerFlagStore(h, header_overflow, false, .release);
+                }
+            }
             self.mark_stack.clearRetainingCapacity();
             self.clearWeakQueuedFlags();
             self.lockWeak();
@@ -3370,6 +3450,9 @@ pub fn Heap(comptime Binding: type) type {
                         while (self.mark_stack.pop()) |h| {
                             self.noteWeakContainer(h);
                             if (minor) traceMinorCell(v, h) else Binding.trace(payloadOf(h), h.kind, v);
+                        }
+                        if (self.mark_overflow.load(.acquire)) {
+                            if (minor) self.drainMarkOverflow(v, true) else self.drainMarkOverflow(v, false);
                         }
                         if (self.deferred_trace.items.len != 0) self.noteMarkWorkFailure();
                         if (self.marked_count == before) break;
