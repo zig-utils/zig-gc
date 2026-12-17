@@ -698,6 +698,11 @@ pub fn Heap(comptime Binding: type) type {
                         v.heap.mark_stack.appendAssumeCapacity(h);
                         return;
                     }
+                    v.pushMarkStackSlow(h);
+                }
+
+                fn pushMarkStackSlow(v: *V, h: *Header) void {
+                    @branchHint(.cold);
                     v.heap.mark_stack.append(v.heap.aux, h) catch {
                         if (v.heap.mark_overflow_recovery) {
                             if (comptime mode == .full_concurrent or mode == .dynamic)
@@ -712,11 +717,16 @@ pub fn Heap(comptime Binding: type) type {
                     };
                 }
 
+                fn panicInvalidCell(cell: *anyopaque) noreturn {
+                    @branchHint(.cold);
+                    std.debug.panic("GC mark of non-GC cell at 0x{x}", .{@intFromPtr(cell)});
+                }
+
                 /// Mark a strong reference. Null-safe and idempotent (tri-color:
                 /// white→grey on first sight, pushed once). The white→grey claim is
                 /// atomic under a concurrent mark so the marker and a mutator's
                 /// `writeBarrier` never both push the same cell.
-                pub fn mark(v: *V, cell: ?*anyopaque) void {
+                pub inline fn mark(v: *V, cell: ?*anyopaque) void {
                     const p = cell orelse return;
                     v.markNonNull(p);
                 }
@@ -724,7 +734,7 @@ pub fn Heap(comptime Binding: type) type {
                 /// Mark a non-null strong reference without an extra null branch.
                 pub inline fn markNonNull(v: *V, cell: *anyopaque) void {
                     const h = Self.headerOf(cell);
-                    if (h.magic != header_magic) std.debug.panic("GC mark of non-GC cell at 0x{x}", .{@intFromPtr(cell)});
+                    if (h.magic != header_magic) panicInvalidCell(cell);
                     v.markHeader(h);
                 }
 
@@ -1057,7 +1067,13 @@ pub fn Heap(comptime Binding: type) type {
         /// later old allocations can therefore never split the prefix before a
         /// re-enable.
         inline fn isNurseryEnabled(self: *const Self) bool {
-            return @atomicLoad(bool, &self.nursery_enabled, .acquire);
+            if (self.parallel) return @atomicLoad(bool, &self.nursery_enabled, .acquire);
+            return self.nursery_enabled;
+        }
+
+        inline fn loadMarkingHot(self: *const Self) bool {
+            if (self.parallel) return self.marking.load(.acquire);
+            return self.marking.load(.monotonic);
         }
 
         pub fn setNurseryEnabled(self: *Self, enabled: bool) void {
@@ -2342,8 +2358,13 @@ pub fn Heap(comptime Binding: type) type {
             h.next = if (owned_enumeration) (if (nursery) self.young_all else null) else self.all;
             h.size = @intCast(payload_bytes);
             h.kind = kind;
-            @atomicStore(u8, &h.flags, (if (born_grey) header_marked else 0) |
-                (if (nursery) header_young else 0), .release);
+            const flags: u8 = (if (born_grey) header_marked else 0) |
+                (if (nursery) header_young else 0);
+            if (born_grey or self.syncAllocMetadata()) {
+                @atomicStore(u8, &h.flags, flags, .release);
+            } else {
+                h.flags = flags;
+            }
             h.age = if (nursery) 0 else tenured_age;
             // An owned backing may reserve a slot before this private header is
             // initialized. Publish only after every field is complete so its
@@ -2415,7 +2436,7 @@ pub fn Heap(comptime Binding: type) type {
             // otherwise it remains lock-free.
             if (self.syncAllocMetadata()) self.lockAlloc();
             defer if (self.syncAllocMetadata()) self.unlockAlloc();
-            return self.publishCellLocked(T, kind, h, self.marking.load(.acquire), true, allocateStableCellId());
+            return self.publishCellLocked(T, kind, h, self.loadMarkingHot(), true, allocateStableCellId());
         }
 
         /// Allocate and initialize a GC-managed cell of type `T` in one call.
@@ -2441,7 +2462,7 @@ pub fn Heap(comptime Binding: type) type {
             const h: *Header = @ptrCast(@alignCast(slab.ptr));
             if (self.syncAllocMetadata()) self.lockAlloc();
             defer if (self.syncAllocMetadata()) self.unlockAlloc();
-            return @ptrCast(@alignCast(self.publishSizedCellLocked(payload_bytes, kind, h, self.marking.load(.acquire), true, allocateStableCellId())));
+            return @ptrCast(@alignCast(self.publishSizedCellLocked(payload_bytes, kind, h, self.loadMarkingHot(), true, allocateStableCellId())));
         }
 
         /// Allocate a dynamically-sized GC-managed cell with `payload_bytes`
@@ -2453,7 +2474,7 @@ pub fn Heap(comptime Binding: type) type {
             const h: *Header = @ptrCast(@alignCast(slab.ptr));
             if (self.syncAllocMetadata()) self.lockAlloc();
             defer if (self.syncAllocMetadata()) self.unlockAlloc();
-            return self.publishSizedCellLocked(payload_bytes, kind, h, self.marking.load(.acquire), true, allocateStableCellId());
+            return self.publishSizedCellLocked(payload_bytes, kind, h, self.loadMarkingHot(), true, allocateStableCellId());
         }
 
         /// Allocate several same-kind cells privately, then publish the
@@ -2663,7 +2684,7 @@ pub fn Heap(comptime Binding: type) type {
         /// tolerant barrier whenever either pointer may be external or stale.
         pub fn writeBarrierFromManaged(self: *Self, owner: *anyopaque, cell: *anyopaque) void {
             const nursery = self.isNurseryEnabled();
-            const is_marking = self.marking.load(.acquire);
+            const is_marking = self.loadMarkingHot();
             if (!nursery and !is_marking) return;
             if (nursery) {
                 // Check the owner's header first — the mutator just wrote to
@@ -3116,8 +3137,11 @@ pub fn Heap(comptime Binding: type) type {
             var v = VisitorFor(.full_stw){ .heap = self };
             var n: usize = 0;
             while (self.mark_stack.pop()) |h| {
-                if (self.mark_stack.items.len != 0)
-                    @prefetch(self.mark_stack.items[self.mark_stack.items.len - 1], .{ .rw = .read, .locality = 1 });
+                const rem = self.mark_stack.items.len;
+                if (rem >= 2)
+                    @prefetch(self.mark_stack.items[rem - 2], .{ .rw = .read, .locality = 1 })
+                else if (rem == 1)
+                    @prefetch(self.mark_stack.items[0], .{ .rw = .read, .locality = 1 });
                 self.noteWeakContainer(h);
                 Binding.trace(payloadOf(h), h.kind, &v);
                 n += 1;
