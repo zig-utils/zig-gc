@@ -88,6 +88,7 @@ const LeafBenchRT = struct {
 
 const SlabBenchRT = struct {
     pub const Kind = enum { node };
+    pub const free_batch_unpublishes = true;
     const Node = struct {
         next: ?*Node = null,
         payload: u64 = 0,
@@ -142,6 +143,9 @@ const SlabBenchRT = struct {
     }
     pub fn commitRelocationCell(self: *SlabBenchRT, old: *anyopaque, new: *anyopaque, total: usize) void {
         self.pool.commitRelocationCell(old, new, total);
+    }
+    pub fn commitRelocationBatch(self: *SlabBenchRT, total: usize, old: []*anyopaque, new: []*anyopaque) void {
+        self.pool.commitRelocationBatch(total, old, new);
     }
     pub fn traceRoots(self: *SlabBenchRT, v: anytype) void {
         for (self.roots.items) |r| v.markNonNull(r);
@@ -241,8 +245,9 @@ pub fn main() !void {
     rt.roots.items.len = old_len;
     heap.setMovingNurseryEnabled(false);
 
-    // 7. Incremental sweep of 200k dead cells (256 cells/step)
+    // 7. Incremental sweep of 200k dead cells (256 cells/step, deferred scratch trim)
     rt.roots.clearRetainingCapacity();
+    heap.setAutoTrimScratch(false);
     const t9 = gc.monotonicNowNs();
     heap.startMarking();
     while (!heap.markStep(1024)) {}
@@ -259,6 +264,8 @@ pub fn main() !void {
         if (done) break;
     }
     const t10 = gc.monotonicNowNs();
+    heap.trimCollectorScratch();
+    heap.setAutoTrimScratch(true);
 
     // ── Mixed Leaf/Container noscan benchmark ─────────────────────────────────
     var leaf_rt = LeafBenchRT{};
@@ -304,6 +311,24 @@ pub fn main() !void {
     slab_heap.collectYoung();
     const ts2 = gc.monotonicNowNs();
 
+    // SlabPool full compaction (100k live cells via commitRelocationBatch)
+    slab_heap.setNurseryEnabled(false);
+    var shead: ?*SlabBenchRT.Node = null;
+    screated = 0;
+    while (screated < minor_count) {
+        const want = @min(sbatch.len, minor_count - screated);
+        const got = try slab_heap.createBatch(SlabBenchRT.Node, .node, sbatch[0..want]);
+        for (sbatch[0..got], 0..) |node, i| {
+            node.* = .{ .next = shead, .payload = screated + i };
+            shead = node;
+        }
+        screated += got;
+    }
+    if (shead) |h| try slab_rt.roots.append(allocator, h);
+    const ts3 = gc.monotonicNowNs();
+    const slab_compacted = slab_heap.collectAndCompact();
+    const ts4 = gc.monotonicNowNs();
+
     // ── Wide multi-branch parallel mark scaling benchmark (400k live cells) ──
     var wide_rt = BenchRT{};
     defer wide_rt.roots.deinit(allocator);
@@ -347,6 +372,7 @@ pub fn main() !void {
         \\  isLeafKind 75%-leaf ({d} live):         {d:.2} ms
         \\  SlabPool createBatch ({d} young):       {d:.2} ms
         \\  SlabPool minor collectYoung (0% surv):  {d:.2} ms
+        \\  SlabPool collectAndCompact ({d} moved): {d:.2} ms
         \\
     , .{
         alloc_count,
@@ -375,5 +401,7 @@ pub fn main() !void {
         minor_count,
         ms(ts0, ts1),
         ms(ts1, ts2),
+        slab_compacted.moved_cells,
+        ms(ts3, ts4),
     });
 }

@@ -110,7 +110,10 @@ cells are marked black immediately without pushing onto the mark stack, deferred
 concurrent worklists, or barrier buffers, and skip `relocateCell`,
 `verifyRelocationCell`, and old-container carding on promotion.
 Returning `false` from `needsFinalize(kind)` skips calling `finalize` during
-sweep and teardown for plain cells with no native resources.
+sweep and teardown for plain cells with no native resources. Bindings whose
+`freeCellStorageBatch` also clears live slot ownership (including `gc.SlabPool`)
+may additionally declare `pub const free_batch_unpublishes = true;` to skip
+per-cell `unpublishCellAllocation` calls on non-finalizable dead cells.
 
 ### Built-in helpers: `SlabPool`, `RootStack`/`GlobalRoots`, and `PhaseTracker`
 
@@ -244,6 +247,7 @@ publication metadata with:
 fn reserveRelocationCell(ctx: *B, total: usize) ?*anyopaque;
 fn releaseRelocationReservation(ctx: *B, allocation: *anyopaque, total: usize) void;
 fn commitRelocationCell(ctx: *B, old: *anyopaque, new: *anyopaque, total: usize) void;
+fn commitRelocationBatch(ctx: *B, total: usize, old: []*anyopaque, new: []*anyopaque) void; // optional batch fast path
 ```
 
 All scratch capacity and destinations are reserved before mutation. Any failure
