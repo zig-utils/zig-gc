@@ -254,6 +254,11 @@ pub fn Heap(comptime Binding: type) type {
         comptime {
             if (@sizeOf(usize) == 8 and @sizeOf(Header) != 32)
                 @compileError("zig-gc Header must remain 32 bytes on 64-bit targets");
+            if (@offsetOf(Header, "magic") != @offsetOf(relocation_mod.InlineForwardHeader, "magic") or
+                @offsetOf(Header, "stable_id") != @offsetOf(relocation_mod.InlineForwardHeader, "forwarded_payload"))
+            {
+                @compileError("zig-gc Header prefix must match InlineForwardHeader for in-header forwarding");
+            }
         }
 
         pub inline fn headerFlagLoad(h: *const Header, mask: u8, comptime order: std.builtin.AtomicOrder) bool {
@@ -3782,7 +3787,7 @@ pub fn Heap(comptime Binding: type) type {
             selection: RelocationSelection,
             old_header: *Header,
             records: *std.ArrayListUnmanaged(RelocationRecordType),
-            forwarding: *std.AutoHashMapUnmanaged(usize, relocation_mod.ForwardingEntry),
+            forwarding: ?*std.AutoHashMapUnmanaged(usize, relocation_mod.ForwardingEntry),
             min_old: *usize,
             max_old: *usize,
             moved_bytes: *usize,
@@ -3797,7 +3802,8 @@ pub fn Heap(comptime Binding: type) type {
                         Binding.canRelocate(self.ctx, old_payload, old_header.kind)),
             };
             if (!selected) return true;
-            const total = header_stride + headerPayloadSize(old_header);
+            const payload_size = old_header.size;
+            const total = header_stride + @as(usize, payload_size);
             const new_header = self.reserveRelocationCell(total) orelse return false;
             std.debug.assert(new_header != @as(*anyopaque, @ptrCast(old_header)));
             std.debug.assert(@intFromPtr(new_header) % 16 == 0);
@@ -3806,14 +3812,16 @@ pub fn Heap(comptime Binding: type) type {
             records.appendAssumeCapacity(.{
                 .id = old_header.stable_id,
                 .kind = old_header.kind,
-                .size = headerPayloadSize(old_header),
+                .size = payload_size,
                 .old_payload = old_payload,
                 .new_payload = new_payload,
             });
-            forwarding.putAssumeCapacity(old_addr, .{
-                .new_payload = new_payload,
-                .id = old_header.stable_id,
-            });
+            if (forwarding) |fwd| {
+                fwd.putAssumeCapacity(old_addr, .{
+                    .new_payload = new_payload,
+                    .id = old_header.stable_id,
+                });
+            }
             if (old_addr < min_old.*) min_old.* = old_addr;
             if (old_addr > max_old.*) max_old.* = old_addr;
             moved_bytes.* += total;
@@ -3839,32 +3847,40 @@ pub fn Heap(comptime Binding: type) type {
 
             var records: std.ArrayListUnmanaged(RelocationRecordType) = .empty;
             defer records.deinit(self.aux);
-            var forwarding: std.AutoHashMapUnmanaged(usize, relocation_mod.ForwardingEntry) = .empty;
-            defer forwarding.deinit(self.aux);
             records.ensureTotalCapacity(self.aux, candidate_bound) catch
                 return .{ .status = .out_of_memory };
-            const index_capacity = std.math.cast(u32, candidate_bound) orelse
-                return .{ .status = .out_of_memory };
-            forwarding.ensureTotalCapacity(self.aux, index_capacity) catch
-                return .{ .status = .out_of_memory };
+
+            // Only allocate a hash forwarding map when post-commit verification
+            // hooks are compiled in (they inspect addresses AFTER old headers
+            // are freed). Rewrite itself uses O(1) in-header forwarding!
+            var verify_forwarding: std.AutoHashMapUnmanaged(usize, relocation_mod.ForwardingEntry) = .empty;
+            defer if (comptime relocation_verify_hooks == 2) verify_forwarding.deinit(self.aux);
+            if (comptime relocation_verify_hooks == 2) {
+                const index_capacity = std.math.cast(u32, candidate_bound) orelse
+                    return .{ .status = .out_of_memory };
+                verify_forwarding.ensureTotalCapacity(self.aux, index_capacity) catch
+                    return .{ .status = .out_of_memory };
+            }
+            const fwd_ptr: ?*std.AutoHashMapUnmanaged(usize, relocation_mod.ForwardingEntry) =
+                if (comptime relocation_verify_hooks == 2) &verify_forwarding else null;
 
             var moved_bytes: usize = 0;
             var min_old: usize = std.math.maxInt(usize);
             var max_old: usize = 0;
             if (selection == .minor_survivor and self.minor_survivors_complete) {
                 for (self.minor_survivors.items) |old_header| {
-                    if (!self.selectRelocationCandidate(selection, old_header, &records, &forwarding, &min_old, &max_old, &moved_bytes)) {
+                    if (!self.selectRelocationCandidate(selection, old_header, &records, fwd_ptr, &min_old, &max_old, &moved_bytes)) {
                         for (records.items) |record|
-                            self.releaseRelocationReservation(headerOf(record.new_payload), header_stride + record.size);
+                            self.releaseRelocationReservation(headerOf(record.new_payload), header_stride + @as(usize, record.size));
                         return .{ .status = .out_of_memory };
                     }
                 }
             } else {
                 var cells = self.cellIterator();
                 while (cells.next()) |old_header| {
-                    if (!self.selectRelocationCandidate(selection, old_header, &records, &forwarding, &min_old, &max_old, &moved_bytes)) {
+                    if (!self.selectRelocationCandidate(selection, old_header, &records, fwd_ptr, &min_old, &max_old, &moved_bytes)) {
                         for (records.items) |record|
-                            self.releaseRelocationReservation(headerOf(record.new_payload), header_stride + record.size);
+                            self.releaseRelocationReservation(headerOf(record.new_payload), header_stride + @as(usize, record.size));
                         return .{ .status = .out_of_memory };
                     }
                 }
@@ -3876,27 +3892,39 @@ pub fn Heap(comptime Binding: type) type {
             if (self.payload_index_enabled and !self.bindingAllCellsUseOwnedStorage()) {
                 const need = std.math.cast(u32, records.items.len) orelse {
                     for (records.items) |record|
-                        self.releaseRelocationReservation(headerOf(record.new_payload), header_stride + record.size);
+                        self.releaseRelocationReservation(headerOf(record.new_payload), header_stride + @as(usize, record.size));
                     return .{ .status = .out_of_memory };
                 };
                 self.payload_index.ensureUnusedCapacity(self.backing, need) catch {
                     for (records.items) |record|
-                        self.releaseRelocationReservation(headerOf(record.new_payload), header_stride + record.size);
+                        self.releaseRelocationReservation(headerOf(record.new_payload), header_stride + @as(usize, record.size));
                     return .{ .status = .out_of_memory };
                 };
             }
 
-            for (records.items) |*record| {
-                const total = header_stride + record.size;
-                const old_bytes: [*]const u8 = @ptrCast(headerOf(record.old_payload));
-                const new_bytes: [*]u8 = @ptrCast(headerOf(record.new_payload));
+            for (records.items, 0..) |*record, i| {
+                if (i + 2 < records.items.len) {
+                    @prefetch(headerOf(records.items[i + 2].old_payload), .{ .rw = .read, .locality = 0 });
+                    @prefetch(headerOf(records.items[i + 2].new_payload), .{ .rw = .write, .locality = 0 });
+                }
+                const total = header_stride + @as(usize, record.size);
+                const old_header = headerOf(record.old_payload);
+                const new_header = headerOf(record.new_payload);
+                const old_bytes: [*]const u8 = @ptrCast(old_header);
+                const new_bytes: [*]u8 = @ptrCast(new_header);
                 @memcpy(new_bytes[0..total], old_bytes[0..total]);
+                // Stamp O(1) in-header forwarding pointer on old_header after
+                // copying the real `magic`/`stable_id` to `new_header`.
+                // `old_header.next` and `old_header.flags` remain untouched.
+                old_header.magic = relocation_mod.forwarded_magic;
+                old_header.stable_id = @fromBackingInt(@as(u64, @intFromPtr(record.new_payload)));
                 record.state = .copied;
             }
 
             const visitor = RelocationVisitorType{
                 .records = records.items,
-                .forwarding = &forwarding,
+                .header_stride = header_stride,
+                .use_inline_forwarding = true,
                 .min_old = min_old,
                 .max_old = max_old,
             };
@@ -3913,9 +3941,9 @@ pub fn Heap(comptime Binding: type) type {
                     Binding.relocateCell(self.ctx, current_payload, old_header.kind, &visitor);
                 }
                 for (self.remembered_owners.items) |owner_header| {
-                    if (owner_header.magic != header_magic) continue;
                     // Newly promoted survivors are already in `minor_survivors`.
                     if (headerFlagLoad(owner_header, header_minor_survivor, .monotonic)) continue;
+                    if (owner_header.magic != header_magic) continue;
                     if (isLeafKind(owner_header.kind)) continue;
                     Binding.relocateCell(self.ctx, payloadOf(owner_header), owner_header.kind, &visitor);
                 }
@@ -3923,6 +3951,16 @@ pub fn Heap(comptime Binding: type) type {
                     if (retired_header.magic != header_magic) continue;
                     if (isLeafKind(retired_header.kind)) continue;
                     Binding.relocateCell(self.ctx, payloadOf(retired_header), retired_header.kind, &visitor);
+                }
+            } else if (selection == .binding and records.items.len == self.live_cells) {
+                // Every live cell moved (zero pinned cells): iterate `records`
+                // linearly with prefetching, avoiding linked-list chasing and
+                // per-cell `visitor.resolve()` lookups.
+                for (records.items, 0..) |record, i| {
+                    if (i + 2 < records.items.len)
+                        @prefetch(records.items[i + 2].new_payload, .{ .rw = .read, .locality = 1 });
+                    if (isLeafKind(record.kind)) continue;
+                    Binding.relocateCell(self.ctx, record.new_payload, record.kind, &visitor);
                 }
             } else {
                 // Pinned cells can still point at moved cells, so rewrite the
@@ -3956,10 +3994,13 @@ pub fn Heap(comptime Binding: type) type {
                 self.minor_survivors.clearRetainingCapacity();
             }
 
-            for (records.items) |record| {
+            for (records.items, 0..) |record, i| {
+                if (i + 2 < records.items.len) {
+                    @prefetch(headerOf(records.items[i + 2].old_payload), .{ .rw = .write, .locality = 0 });
+                }
                 const old_header = headerOf(record.old_payload);
                 const new_header = headerOf(record.new_payload);
-                const total = header_stride + record.size;
+                const total = header_stride + @as(usize, record.size);
                 self.unindexPayloadLocked(old_header);
                 self.indexPayloadLocked(new_header);
                 // The old liveness witness disappears only after roots, edges,
@@ -3970,15 +4011,19 @@ pub fn Heap(comptime Binding: type) type {
                     headerFlagClearPlain(new_header, header_minor_survivor);
             }
             if (comptime relocation_verify_hooks == 2) {
-                // Forwarding records are still live, while the binding's
-                // publication/index metadata already names only committed
-                // destinations. Verification must be allocation-free and may
-                // trap on any stale old payload retained by the embedder.
-                Binding.verifyRelocationRoots(self.ctx, &visitor);
+                // Old headers have now been freed; use the hash-backed visitor
+                // so verification never dereferences reclaimed storage.
+                const verify_visitor = RelocationVisitorType{
+                    .records = records.items,
+                    .forwarding = &verify_forwarding,
+                    .min_old = min_old,
+                    .max_old = max_old,
+                };
+                Binding.verifyRelocationRoots(self.ctx, &verify_visitor);
                 var verify_cells = self.cellIterator();
                 while (verify_cells.next()) |header| {
                     if (isLeafKind(header.kind)) continue;
-                    Binding.verifyRelocationCell(self.ctx, payloadOf(header), header.kind, &visitor);
+                    Binding.verifyRelocationCell(self.ctx, payloadOf(header), header.kind, &verify_visitor);
                 }
             }
             self.lockWeak();
@@ -3998,13 +4043,15 @@ pub fn Heap(comptime Binding: type) type {
             defer self.unlockRemember();
 
             for (self.remembered_owners.items) |*header| {
-                if (header.*.magic != header_magic) continue;
+                const m = header.*.magic;
+                if (m != header_magic and m != relocation_mod.forwarded_magic) continue;
                 header.* = headerOf(visitor.resolve(payloadOf(header.*)));
             }
 
             var retained_targets: usize = 0;
             for (self.remembered_targets.items) |header| {
-                if (header.magic != header_magic) continue;
+                const m = header.magic;
+                if (m != header_magic and m != relocation_mod.forwarded_magic) continue;
                 const current = headerOf(visitor.resolve(payloadOf(header)));
                 if (headerFlagLoad(current, header_young, .monotonic)) {
                     self.remembered_targets.items[retained_targets] = current;

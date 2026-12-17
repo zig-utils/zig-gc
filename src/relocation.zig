@@ -4,7 +4,17 @@
 const std = @import("std");
 const StableCellId = @import("sync.zig").StableCellId;
 
-pub const RelocationState = enum {
+/// Sentinel written to `old_header.magic` after the cell has been copied to
+/// `new_header`, signaling that `old_header.stable_id` holds the forwarded
+/// `new_payload` address for O(1) zero-hash pointer resolution during rewrite.
+pub const forwarded_magic: u64 = 0x7a67_6763_6677_6421;
+
+pub const InlineForwardHeader = extern struct {
+    magic: u64,
+    forwarded_payload: u64,
+};
+
+pub const RelocationState = enum(u8) {
     reserved,
     copied,
     rewritten,
@@ -17,11 +27,11 @@ pub const ForwardingEntry = struct {
 
 pub fn RelocationRecord(comptime Kind: type) type {
     return struct {
-        id: StableCellId,
-        kind: Kind,
-        size: usize,
         old_payload: *anyopaque,
         new_payload: *anyopaque,
+        id: StableCellId,
+        size: u32,
+        kind: Kind,
         state: RelocationState = .reserved,
     };
 }
@@ -34,14 +44,22 @@ pub fn RelocationVisitor(comptime Kind: type) type {
     return struct {
         const Record = RelocationRecord(Kind);
         records: []const Record,
-        forwarding: *const std.AutoHashMapUnmanaged(usize, ForwardingEntry),
+        forwarding: ?*const std.AutoHashMapUnmanaged(usize, ForwardingEntry) = null,
+        header_stride: usize = 32,
+        use_inline_forwarding: bool = false,
         min_old: usize = 0,
         max_old: usize = std.math.maxInt(usize),
 
         pub inline fn resolve(self: *const @This(), old_payload: *anyopaque) *anyopaque {
             const addr = @intFromPtr(old_payload);
             if (addr < self.min_old or addr > self.max_old) return old_payload;
-            const entry = self.forwarding.get(addr) orelse return old_payload;
+            if (self.use_inline_forwarding) {
+                const fwd: *const InlineForwardHeader = @ptrFromInt(addr - self.header_stride);
+                if (fwd.magic == forwarded_magic)
+                    return @ptrFromInt(@as(usize, @intCast(fwd.forwarded_payload)));
+                return old_payload;
+            }
+            const entry = self.forwarding.?.get(addr) orelse return old_payload;
             return entry.new_payload;
         }
 
@@ -65,13 +83,23 @@ pub fn RelocationVisitor(comptime Kind: type) type {
         pub inline fn moved(self: *const @This(), old_payload: *anyopaque) bool {
             const addr = @intFromPtr(old_payload);
             if (addr < self.min_old or addr > self.max_old) return false;
-            return self.forwarding.contains(addr);
+            if (self.use_inline_forwarding) {
+                const fwd: *const InlineForwardHeader = @ptrFromInt(addr - self.header_stride);
+                return fwd.magic == forwarded_magic;
+            }
+            return self.forwarding.?.contains(addr);
         }
 
         pub fn stableId(self: *const @This(), old_payload: *anyopaque) ?StableCellId {
             const addr = @intFromPtr(old_payload);
             if (addr < self.min_old or addr > self.max_old) return null;
-            const entry = self.forwarding.get(addr) orelse return null;
+            if (self.use_inline_forwarding) {
+                const fwd: *const InlineForwardHeader = @ptrFromInt(addr - self.header_stride);
+                if (fwd.magic != forwarded_magic) return null;
+                const new_hdr: *const InlineForwardHeader = @ptrFromInt(@as(usize, @intCast(fwd.forwarded_payload)) - self.header_stride);
+                return .init(new_hdr.forwarded_payload);
+            }
+            const entry = self.forwarding.?.get(addr) orelse return null;
             return entry.id;
         }
     };
