@@ -1,6 +1,6 @@
 {
   "name": "zig-gc",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "High-performance embeddable garbage collector library for Zig (precise & conservative tracing, generational moving nursery, incremental/parallel mark-sweep, 64KiB SlabPool)",
   "license": "MIT",
   "repository": {
