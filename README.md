@@ -211,7 +211,10 @@ fn relocateCell(ctx: *B, cell: *anyopaque, kind: Kind, v: anytype) void;
 `canRelocate` may pin any cell (`canRelocateYoung` overrides candidate selection
 for moving minor cycles via `setMovingNurseryEnabled(true)` and
 `collectYoungAndCompact()`, which rewrites only roots, young survivors, and
-remembered/retired owners in O(young + remembered)). Both rewrite hooks must
+remembered/retired owners and stops list repair at the first unmoved old cell in
+strict O(young + remembered)). Pointer rewriting uses O(1) in-header forwarding
+pointers with zero hash-table allocation (falling back to a hash table only for
+optional post-commit `verifyRelocation*` audits). Both rewrite hooks must
 replace every pointer with `v.resolve(old)` (or typed helpers
 `v.resolveTyped(T, ptr)`, `v.resolveSlot(T, &opt_ptr)`,
 `v.resolveSlice(T, slice)`); the resolver returns the destination for a moved

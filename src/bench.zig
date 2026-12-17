@@ -304,11 +304,41 @@ pub fn main() !void {
     slab_heap.collectYoung();
     const ts2 = gc.monotonicNowNs();
 
+    // ── Wide multi-branch parallel mark scaling benchmark (400k live cells) ──
+    var wide_rt = BenchRT{};
+    defer wide_rt.roots.deinit(allocator);
+    var wide_heap = gc.Heap(BenchRT).init(allocator, &wide_rt);
+    defer wide_heap.deinit();
+    wide_heap.setPayloadIndexEnabled(false);
+
+    const wide_count: usize = 400_000;
+    const wide_chains: usize = 32;
+    const wide_per_chain: usize = wide_count / wide_chains;
+    for (0..wide_chains) |c| {
+        var whead: ?*N = null;
+        for (0..wide_per_chain) |i| {
+            const node = try wide_heap.createInit(N, .node, .{ .next = whead, .payload = c * wide_per_chain + i });
+            whead = node;
+        }
+        if (whead) |h| try wide_rt.roots.append(allocator, h);
+    }
+    const tw0 = gc.monotonicNowNs();
+    wide_heap.collect();
+    const tw1 = gc.monotonicNowNs();
+    wide_heap.setMarkThreads(4);
+    wide_heap.collect(); // warm persistent worker pool
+    const tw2 = gc.monotonicNowNs();
+    wide_heap.collect();
+    const tw3 = gc.monotonicNowNs();
+    wide_heap.setMarkThreads(1);
+
     std.debug.print(
         \\zig-gc microbenchmarks:
         \\  create ({d} cells):                     {d:.2} ms
         \\  full mark-sweep 1-thread ({d} live):    {d:.2} ms
         \\  full mark-sweep 4-thread ({d} live):    {d:.2} ms
+        \\  wide graph 1-thread ({d} live):         {d:.2} ms
+        \\  wide graph 4-thread ({d} live):         {d:.2} ms
         \\  collectAndCompact ({d} moved):          {d:.2} ms
         \\  createBatch ({d} young):                {d:.2} ms
         \\  minor collectYoung (0% survive):        {d:.2} ms
@@ -325,6 +355,10 @@ pub fn main() !void {
         ms(t2, t3),
         alloc_count,
         ms(t3a, t3b),
+        wide_count,
+        ms(tw0, tw1),
+        wide_count,
+        ms(tw2, tw3),
         compacted.moved_cells,
         ms(t4, t5),
         minor_count,
