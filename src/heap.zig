@@ -16,17 +16,25 @@
 //!
 //! Optional hooks:
 //!   fn hasWeakWork(ctx: *B) bool;
+//!   fn isWeakContainer(kind: Kind) bool;
 //!   fn freeCellStorageBatch(ctx: *B, total: usize, allocations: []*anyopaque) void;
+//!   fn allocateCellBatch(ctx: *B, total: usize, out: []*anyopaque) usize;
+//!   fn recoverAllocationFailure(ctx: *B) bool;
 //!   fn traceEphemeron(ctx: *B, cell: *anyopaque, kind: Kind, v: anytype) void;
 //!   fn afterWeak(ctx: *B, cell: *anyopaque, kind: Kind) void;
+//!   fn afterWeakRoots(ctx: *B) void;
+//!   fn afterSweep(ctx: *B) void;
 //!   fn traceOldOnMinor(kind: Kind) bool;
 //!   fn classifyConservativeInterior(ctx: *B, address: usize) InteriorOwnership;
+//!   fn usesOwnedCellStorage(ctx: *B, total: usize) bool;
+//!   fn ownsCellAllocation(ctx: *B, allocation: *anyopaque) bool;
 //!   fn allCellsUseOwnedStorage(ctx: *B) bool;
 //!   fn publishCellAllocation(ctx: *B, allocation: *anyopaque, total: usize) void;
 //!   fn publishCellAllocationBatch(ctx: *B, payloads: []*anyopaque, total: usize, payload_offset: usize) void;
 //!   fn unpublishCellAllocation(ctx: *B, allocation: *anyopaque, total: usize) void;
 //!   fn ownedCellIterator(ctx: *B) Iterator; // Iterator.next() ?*anyopaque
 //!   fn canRelocate(ctx: *B, cell: *anyopaque, kind: Kind) bool;
+//!   fn canRelocateYoung(ctx: *B, cell: *anyopaque, kind: Kind) bool;
 //!   fn relocateRoots(ctx: *B, v: anytype) void;
 //!   fn relocateCell(ctx: *B, cell: *anyopaque, kind: Kind, v: anytype) void;
 //!   fn verifyRelocationRoots(ctx: *B, v: anytype) void;

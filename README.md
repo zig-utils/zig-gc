@@ -71,12 +71,34 @@ empty ephemeron, weak-slot, and after-weak passes with:
 
 ```zig
 fn hasWeakWork(ctx: *B) bool;
+fn isWeakContainer(kind: Kind) bool;
+fn traceEphemeron(ctx: *B, cell: *anyopaque, kind: Kind, v: anytype) void;
+fn afterWeak(ctx: *B, cell: *anyopaque, kind: Kind) void;
+fn afterWeakRoots(ctx: *B) void;
+fn afterSweep(ctx: *B) void;
 ```
 
-Returning `false` is a correctness promise that the heap has no weak slots,
-ephemeron edges, or after-weak cleanup records. A monotonic false-to-true flag
-is sufficient and may conservatively remain true for the rest of the heap
-lifetime. Bindings without this hook always run the weak passes.
+Returning `false` from `hasWeakWork` is a correctness promise that the heap has
+no weak slots, ephemeron edges, or after-weak cleanup records. A monotonic
+false-to-true flag is sufficient and may conservatively remain true for the rest
+of the heap lifetime. Bindings without this hook always run the weak passes.
+Supplying `isWeakContainer(kind)` lets the collector record only marked weak
+containers during tracing so ephemeron fixpoint iterations and `afterWeak`
+passes run in O(weak containers) instead of walking all live cells.
+`afterWeakRoots` runs after atomic weak roots (`v.markWeakAtomic`) are cleared,
+and `afterSweep` runs once per successful sweep after `alloc_lock` is released.
+
+Additional optional hooks for backing storage, conservative interior lookups,
+unbarriered old kinds, and allocation recovery:
+
+```zig
+fn freeCellStorageBatch(ctx: *B, total: usize, allocations: []*anyopaque) void;
+fn recoverAllocationFailure(ctx: *B) bool;
+fn traceOldOnMinor(kind: Kind) bool;
+fn classifyConservativeInterior(ctx: *B, address: usize) InteriorOwnership;
+fn publishCellAllocation(ctx: *B, allocation: *anyopaque, total: usize) void;
+fn unpublishCellAllocation(ctx: *B, allocation: *anyopaque, total: usize) void;
+```
 
 An embedder whose backing allocator can reserve several equal-size slabs under
 one size-class lock may also provide:
@@ -144,11 +166,14 @@ hooks:
 
 ```zig
 fn canRelocate(ctx: *B, cell: *anyopaque, kind: Kind) bool;
+fn canRelocateYoung(ctx: *B, cell: *anyopaque, kind: Kind) bool; // optional minor-only override
 fn relocateRoots(ctx: *B, v: anytype) void;
 fn relocateCell(ctx: *B, cell: *anyopaque, kind: Kind, v: anytype) void;
 ```
 
-`canRelocate` may pin any cell. Both rewrite hooks must replace every pointer
+`canRelocate` may pin any cell (`canRelocateYoung` overrides candidate selection
+for moving minor cycles via `setMovingNurseryEnabled(true)` and
+`collectYoungAndCompact()`). Both rewrite hooks must replace every pointer
 with `v.resolve(old)`; the resolver returns the destination for a moved cell and
 the original address for a pinned cell. Pinned cells are still passed to
 `relocateCell` because they may point at moved children. The collector exposes
@@ -191,20 +216,40 @@ const gc = @import("gc");
 var rt = MyRuntime{};                 // holds your roots + finalizer state
 var heap = gc.Heap(MyRuntime).init(allocator, &rt);
 defer heap.deinit();                  // frees + finalizes everything left
+heap.setMinThresholdBytes(256 * 1024); // configurable full-heap policy
+heap.setGrowthFactorPercent(200);
 heap.setNurseryTenuringAge(3);        // retain survivors for three minor cycles
 heap.setNurseryEnabled(true);
 
 const obj = try heap.create(MyObject, .object); // uninitialized payload
 obj.* = .{ ... };                      // initialize before the next safepoint
+const ready = try heap.createInit(MyObject, .object, .{ ... }); // or in one call
+const flex = try heap.createExtra(MyHeader, 64, .object);       // trailing bytes
 
 var objects: [32]*MyObject = undefined;
 const count = try heap.createBatch(MyObject, .object, &objects); // one metadata lock
 for (objects[0..count]) |item| item.* = .{ ... }; // initialize before a safepoint
 
+heap.writeBarrierFromManaged(obj, ready); // exact fast barrier for managed cells
+heap.writeBarrierSlice(obj, &.{ ready }); // batched barrier for bulk copies
+heap.addExternalBytes(1024 * 1024);       // track native-backed buffers (e.g. ArrayBuffer)
+
 heap.maybeCollect();                   // call at safepoints; collects past a threshold
 heap.collect();                        // or force a full stop-the-world cycle
 const compacted = heap.collectAndCompact(); // opt-in binding: collect + relocate
 const stats = heap.accounting();       // race-safe generation + heap telemetry
+const by_kind = heap.statsByKind();    // quiescent per-Kind cell/byte breakdown
+try heap.verifyHeap();                 // debug/diagnostic invariant audit
+```
+
+## Development
+
+```sh
+zig build test                       # run unit tests
+zig build test -Dtest-filter=fuzzer  # run a single test by substring
+zig build test -Dtsan=true           # ThreadSanitizer concurrency gate (Linux)
+zig build bench                      # run ReleaseFast microbenchmarks
+zig build fmt                        # verify formatting
 ```
 
 `create` and `createBatch` return uninitialized payloads — initialize them
