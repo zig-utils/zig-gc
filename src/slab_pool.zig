@@ -666,7 +666,11 @@ pub const SlabPool = struct {
 
     fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *SlabPool = @ptrCast(@alignCast(ctx));
-        if (alignment.toByteUnits() <= 16) {
+        // `zig-gc` always allocates cell slabs with 16-byte alignment. Routing
+        // only 16-byte-aligned allocations into slab chunks / `large_allocs`
+        // keeps internal 8-byte-aligned collector scratch (`mark_stack`,
+        // `weak_slots`, etc.) on `backing` when `aux == backing`.
+        if (alignment.toByteUnits() == 16) {
             if (sizeClassIndex(len)) |class_index| {
                 sync.spinLockAcquire(&self.class_locks[class_index].state);
                 defer sync.spinLockRelease(&self.class_locks[class_index].state);
