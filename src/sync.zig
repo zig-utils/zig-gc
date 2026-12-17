@@ -50,23 +50,52 @@ pub fn allocateStableCellId() StableCellId {
     return .init(allocateStableCellIdRange(1));
 }
 
+const use_futex = !builtin.single_threaded and @hasDecl(std.Thread, "Futex");
+
 pub inline fn spinLockAcquire(state: *std.atomic.Value(u32)) void {
+    // Fast uncontended acquire: single atomic CAS (0 -> 1).
+    if (state.cmpxchgWeak(0, 1, .acquire, .monotonic) == null) return;
+    spinLockAcquireSlow(state);
+}
+
+fn spinLockAcquireSlow(state: *std.atomic.Value(u32)) void {
+    @branchHint(.cold);
+    // Phase 1: short TTAS read-spin before escalating to OS sleep.
     var spins: usize = 0;
-    while (state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
-        while (state.load(.monotonic) != 0) : (spins += 1) {
-            // Read-spin (TTAS) while a peer owns the short critical section
-            // instead of issuing a failing CAS on every pass, and yield
-            // periodically to prevent CPU starvation on saturated heaps.
-            if ((spins & 0x3f) == 0x3f)
-                std.Thread.yield() catch {}
-            else
-                std.atomic.spinLoopHint();
+    while (spins < 64) : (spins += 1) {
+        if (state.load(.monotonic) == 0) {
+            if (state.cmpxchgWeak(0, 1, .acquire, .monotonic) == null) return;
+        }
+        std.atomic.spinLoopHint();
+    }
+
+    if (comptime use_futex) {
+        // Phase 2: 3-state futex parking (0 = unlocked, 1 = locked, 2 = contended).
+        while (state.swap(2, .acquire) != 0) {
+            std.Thread.Futex.wait(state, 2);
+        }
+    } else {
+        while (state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+            var yield_spins: usize = 0;
+            while (state.load(.monotonic) != 0) : (yield_spins += 1) {
+                if ((yield_spins & 0x3f) == 0x3f)
+                    std.Thread.yield() catch {}
+                else
+                    std.atomic.spinLoopHint();
+            }
         }
     }
 }
 
 pub inline fn spinLockRelease(state: *std.atomic.Value(u32)) void {
-    state.store(0, .release);
+    if (comptime use_futex) {
+        // Uncontended fast release: swap 1 -> 0 without syscall.
+        if (state.swap(0, .release) == 2) {
+            std.Thread.Futex.wake(state, 1);
+        }
+    } else {
+        state.store(0, .release);
+    }
 }
 
 const use_pthread_weak_lock = builtin.link_libc and switch (builtin.os.tag) {
