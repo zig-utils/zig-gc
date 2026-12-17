@@ -39,7 +39,7 @@ jobs:
           zig build test -Dlink-libc=false
 
       - name: Publish to Pantry and create GitHub Release
-        uses: pantry-pm/pantry/packages/action@48a1efe6712b927f0ef131f9ac839d86cbabdf5b
+        uses: pantry-pm/pantry/packages/action@783f4276bbdb11c3c5b9e85010a84214c821848c
         with:
           install: 'false'
           publish: zig
