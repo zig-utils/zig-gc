@@ -189,6 +189,8 @@ pub fn Heap(comptime Binding: type) type {
         pub const RelocationRecordType = RelocationRecord(Kind);
         pub const RelocationVisitorType = RelocationVisitor(Kind);
         const has_owned_cell_iterator = @hasDecl(Binding, "ownedCellIterator");
+        const binding_free_batch_unpublishes = @hasDecl(Binding, "freeCellStorageBatch") and
+            @hasDecl(Binding, "free_batch_unpublishes") and Binding.free_batch_unpublishes;
         const relocation_graph_hooks = @as(u2, @intFromBool(@hasDecl(Binding, "canRelocate"))) +
             @as(u2, @intFromBool(@hasDecl(Binding, "relocateRoots"))) +
             @as(u2, @intFromBool(@hasDecl(Binding, "relocateCell")));
@@ -3343,8 +3345,10 @@ pub fn Heap(comptime Binding: type) type {
                     }
                     self.sweep_survivors_tail = h;
                 } else {
-                    self.bindingUnpublishCellAllocation(h, total);
-                    if (bindingNeedsFinalize(h.kind)) Binding.finalize(self.ctx, payloadOf(h), h.kind);
+                    const needs_fin = bindingNeedsFinalize(h.kind);
+                    if (needs_fin or !binding_free_batch_unpublishes)
+                        self.bindingUnpublishCellAllocation(h, total);
+                    if (needs_fin) Binding.finalize(self.ctx, payloadOf(h), h.kind);
                     self.unindexPayloadLocked(h);
                     h.magic = 0;
                     reclaimed_cells += 1;
@@ -5074,8 +5078,10 @@ pub fn Heap(comptime Binding: type) type {
                     if (comptime minor) counts.young_bytes += total;
                     // Stop owned classifiers from returning this slot before
                     // finalization clears side state or its header is reused.
-                    self.bindingUnpublishCellAllocation(h, total);
-                    if (bindingNeedsFinalize(h.kind)) Binding.finalize(self.ctx, payloadOf(h), h.kind);
+                    const needs_fin = bindingNeedsFinalize(h.kind);
+                    if (needs_fin or !binding_free_batch_unpublishes)
+                        self.bindingUnpublishCellAllocation(h, total);
+                    if (needs_fin) Binding.finalize(self.ctx, payloadOf(h), h.kind);
                     self.unindexPayloadLocked(h);
                     h.magic = 0;
                     if (walk_young_all) {
@@ -5294,8 +5300,10 @@ pub fn Heap(comptime Binding: type) type {
             var cells = self.cellIterator();
             while (cells.next()) |h| {
                 const total = header_stride + headerPayloadSize(h);
-                self.bindingUnpublishCellAllocation(h, total);
-                if (bindingNeedsFinalize(h.kind)) Binding.finalize(self.ctx, payloadOf(h), h.kind);
+                const needs_fin = bindingNeedsFinalize(h.kind);
+                if (needs_fin or !free_cell_storage or !binding_free_batch_unpublishes)
+                    self.bindingUnpublishCellAllocation(h, total);
+                if (needs_fin) Binding.finalize(self.ctx, payloadOf(h), h.kind);
                 h.magic = 0;
                 if (free_cell_storage) {
                     if (@hasDecl(Binding, "freeCellStorageBatch")) {

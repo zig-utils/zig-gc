@@ -536,6 +536,49 @@ pub const SlabPool = struct {
         if (self.large_allocs.getPtr(addr)) |entry| entry.live = false;
     }
 
+    pub fn unpublishCellAllocationBatch(self: *SlabPool, allocations: []*anyopaque, total: usize) void {
+        _ = total;
+        sync.spinLockAcquire(&self.registry_lock);
+        defer sync.spinLockRelease(&self.registry_lock);
+        var cached_base: usize = 0;
+        var cached_chunk: ?*Chunk = null;
+        var pending_chunk: ?*Chunk = null;
+        var pending_word: usize = 0;
+        var pending_mask: BitmapWord = 0;
+        for (allocations) |allocation| {
+            const addr = @intFromPtr(allocation);
+            const base = addr & ~chunk_mask;
+            const chunk = if (base == cached_base and cached_chunk != null)
+                cached_chunk.?
+            else blk: {
+                if (self.chunk_map.get(base)) |found| {
+                    cached_base = base;
+                    cached_chunk = found;
+                    break :blk found;
+                }
+                if (self.large_allocs.getPtr(addr)) |entry| entry.live = false;
+                continue;
+            };
+            const index = chunk.slotIndexOfExact(addr) orelse continue;
+            const w = index >> bitmap_shift;
+            const bit: BitShift = @intCast(index & bitmap_mask);
+            const mask = @as(BitmapWord, 1) << bit;
+            if (pending_chunk == chunk and pending_word == w) {
+                pending_mask |= mask;
+            } else {
+                if (pending_chunk) |pc| {
+                    _ = pc.live_bitmap[pending_word].fetchAnd(~pending_mask, .release);
+                }
+                pending_chunk = chunk;
+                pending_word = w;
+                pending_mask = mask;
+            }
+        }
+        if (pending_chunk) |pc| {
+            _ = pc.live_bitmap[pending_word].fetchAnd(~pending_mask, .release);
+        }
+    }
+
     fn flushReleasedWordClassLocked(
         self: *SlabPool,
         class_index: usize,
