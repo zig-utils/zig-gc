@@ -347,6 +347,8 @@ pub fn Heap(comptime Binding: type) type {
         /// correctly aligned, and `payload - header_stride` recovers the header
         /// in O(1) regardless of cell type.
         const header_stride = std.mem.alignForward(usize, @sizeOf(Header), 16);
+        pub const cell_header_size: usize = header_stride;
+        pub const cell_alignment: usize = 16;
 
         /// Uniform heap walk. Exact owned-storage bindings enumerate their
         /// published slots in slab order; every other binding retains the
@@ -414,6 +416,15 @@ pub fn Heap(comptime Binding: type) type {
             return header_stride + @sizeOf(T);
         }
 
+        /// Exact backing allocation size for a cell payload with `extra_bytes`
+        /// of trailing flexible storage. Returns `error.OutOfMemory` if the
+        /// combined payload exceeds the 32-bit header size field.
+        pub fn cellAllocationBytesExtra(comptime T: type, extra_bytes: usize) error{OutOfMemory}!usize {
+            const payload_bytes = std.math.add(usize, @sizeOf(T), extra_bytes) catch return error.OutOfMemory;
+            if (payload_bytes > std.math.maxInt(u32)) return error.OutOfMemory;
+            return std.math.add(usize, header_stride, payload_bytes) catch return error.OutOfMemory;
+        }
+
         backing: std.mem.Allocator,
         /// Scratch allocator for the collector's own bookkeeping that the marker
         /// thread and a mutator both touch during a *concurrent* mark — the
@@ -452,9 +463,18 @@ pub fn Heap(comptime Binding: type) type {
         publication_shards: [publication_shard_count]CacheAlignedPublicationShard = @splat(.{}),
         live_cells: usize = 0,
         bytes_live: usize = 0,
-        /// Collect when `bytes_live` crosses this; reset to 2× live after a
-        /// collection (a simple allocation-rate-agnostic growth policy).
+        /// Native/external bytes owned by live GC cells (e.g. ArrayBuffer
+        /// backing stores) reported via `addExternalBytes`/`subExternalBytes`.
+        /// Factored into `shouldCollect()` and `shouldCollectOld()` so small
+        /// wrapper cells owning huge native allocations still trigger GC.
+        external_bytes: std.atomic.Value(usize) = .init(0),
+        /// Collect when `bytes_live + external_bytes` crosses this; reset to
+        /// `clamp(bytes_live * growth_factor_pct / 100, min_threshold_bytes, max_threshold_bytes)`
+        /// after a full collection.
         threshold_bytes: usize = 64 * 1024,
+        min_threshold_bytes: usize = 64 * 1024,
+        max_threshold_bytes: usize = std.math.maxInt(usize),
+        growth_factor_pct: u16 = 200,
         mark_stack: std.ArrayListUnmanaged(*Header) = .empty,
         weak_slots: std.ArrayListUnmanaged(*?*anyopaque) = .empty,
         /// Weak roots owned by concurrent embedders. Unlike cell-internal weak
@@ -1030,6 +1050,73 @@ pub fn Heap(comptime Binding: type) type {
             self.tenuring_age = age;
         }
 
+        /// Configure the minimum full-heap collection threshold (default 64 KiB).
+        pub fn setMinThresholdBytes(self: *Self, bytes: usize) void {
+            std.debug.assert(bytes > 0);
+            std.debug.assert(!self.marking.load(.acquire));
+            self.min_threshold_bytes = bytes;
+            self.threshold_bytes = @min(self.max_threshold_bytes, @max(self.threshold_bytes, bytes));
+        }
+
+        /// Configure an upper bound on the full-heap collection threshold
+        /// (default unbounded). Useful for memory-constrained environments.
+        pub fn setMaxThresholdBytes(self: *Self, bytes: usize) void {
+            std.debug.assert(bytes > 0);
+            std.debug.assert(!self.marking.load(.acquire));
+            self.max_threshold_bytes = bytes;
+            self.threshold_bytes = @min(self.threshold_bytes, bytes);
+        }
+
+        /// Configure the post-full-collection growth multiplier as a percentage
+        /// (e.g. `200` = 2.0× live bytes, `150` = 1.5×). Must be at least 100.
+        pub fn setGrowthFactorPercent(self: *Self, percent: u16) void {
+            std.debug.assert(percent >= 100);
+            std.debug.assert(!self.marking.load(.acquire));
+            self.growth_factor_pct = percent;
+        }
+
+        /// Account for native/external memory retained by a GC cell (e.g. an
+        /// ArrayBuffer or string backing store). Thread-safe.
+        pub fn addExternalBytes(self: *Self, bytes: usize) void {
+            if (bytes == 0) return;
+            var cur = self.external_bytes.load(.monotonic);
+            while (true) {
+                const next = cur +| bytes;
+                if (self.external_bytes.cmpxchgWeak(cur, next, .release, .monotonic)) |obs| {
+                    cur = obs;
+                    continue;
+                }
+                return;
+            }
+        }
+
+        /// Release previously reported native/external memory (saturating at 0).
+        /// Safe to call from finalizers and peer mutators.
+        pub fn subExternalBytes(self: *Self, bytes: usize) void {
+            if (bytes == 0) return;
+            var cur = self.external_bytes.load(.monotonic);
+            while (true) {
+                const next = cur -| bytes;
+                if (self.external_bytes.cmpxchgWeak(cur, next, .release, .monotonic)) |obs| {
+                    cur = obs;
+                    continue;
+                }
+                return;
+            }
+        }
+
+        pub fn externalBytes(self: *const Self) usize {
+            return self.external_bytes.load(.acquire);
+        }
+
+        pub fn isMarking(self: *const Self) bool {
+            return self.marking.load(.acquire);
+        }
+
+        pub fn isConcurrentMarking(self: *const Self) bool {
+            return self.concurrent.load(.acquire);
+        }
+
         /// Race-safe accounting snapshot for embedders that expose heap usage
         /// or collection telemetry. `live_bytes` includes the collector header
         /// and payload allocation for every currently live cell. The
@@ -1038,6 +1125,7 @@ pub fn Heap(comptime Binding: type) type {
         pub const Accounting = struct {
             live_cells: usize,
             live_bytes: usize,
+            external_bytes: usize,
             last_full_collection_bytes: usize,
             collections: usize,
             full_collections: usize,
@@ -1088,6 +1176,7 @@ pub fn Heap(comptime Binding: type) type {
             return .{
                 .live_cells = self.live_cells,
                 .live_bytes = self.bytes_live,
+                .external_bytes = self.external_bytes.load(.acquire),
                 .last_full_collection_bytes = self.last_full_collection_bytes,
                 .collections = self.collections,
                 .full_collections = self.full_collections,
@@ -1144,6 +1233,16 @@ pub fn Heap(comptime Binding: type) type {
             self.old_on_minor_scan_pending = true;
             self.promoted_cells += promoted_cells;
             self.promoted_bytes += promoted_bytes;
+        }
+
+        fn nextFullThreshold(self: *const Self, live_bytes: usize) usize {
+            const scaled_wide: u128 = (@as(u128, live_bytes) * @as(u128, self.growth_factor_pct)) / 100;
+            const scaled: usize = if (scaled_wide > std.math.maxInt(usize))
+                std.math.maxInt(usize)
+            else
+                @intCast(scaled_wide);
+            const floor = @min(self.min_threshold_bytes, self.max_threshold_bytes);
+            return @min(self.max_threshold_bytes, @max(floor, scaled));
         }
 
         fn doubledBytes(bytes: usize) usize {
@@ -1519,8 +1618,7 @@ pub fn Heap(comptime Binding: type) type {
             return true;
         }
 
-        inline fn allocateCellSlab(self: *Self, comptime T: type) ![]align(16) u8 {
-            const total = cellAllocationBytes(T);
+        inline fn allocateRawCellSlab(self: *Self, total: usize) ![]align(16) u8 {
             return self.backing.alignedAlloc(u8, .@"16", total) catch |err| blk: {
                 if (err == error.OutOfMemory and @hasDecl(Binding, "recoverAllocationFailure")) {
                     if (Binding.recoverAllocationFailure(self.ctx)) {
@@ -1531,11 +1629,22 @@ pub fn Heap(comptime Binding: type) type {
             };
         }
 
-        /// Publish one privately allocated header. The caller serializes
-        /// allocation metadata when required and supplies one marking-state
-        /// snapshot for the complete publication batch.
-        inline fn publishCellLocked(self: *Self, comptime T: type, kind: Kind, h: *Header, born_grey: bool, publish_binding: bool) *T {
-            const total = cellAllocationBytes(T);
+        inline fn allocateCellSlab(self: *Self, comptime T: type) ![]align(16) u8 {
+            return self.allocateRawCellSlab(cellAllocationBytes(T));
+        }
+
+        /// Publish one privately allocated header with a runtime payload byte
+        /// size. Used by both fixed-size `create` and variable-size `createExtra`
+        /// / `createSized`.
+        inline fn publishSizedCellLocked(
+            self: *Self,
+            payload_bytes: usize,
+            kind: Kind,
+            h: *Header,
+            born_grey: bool,
+            publish_binding: bool,
+        ) *anyopaque {
+            const total = header_stride + payload_bytes;
             // Field-wise init (not a struct literal) so packed flags are written
             // *atomically*: under a parallel concurrent mark the marker may
             // `claimMark` this born-grey cell (an atomic CAS) the instant a peer
@@ -1550,7 +1659,7 @@ pub fn Heap(comptime Binding: type) type {
             const owned_enumeration = self.bindingEnumeratesOwnedCells();
             const nursery = self.isNurseryEnabled();
             h.next = if (owned_enumeration) (if (nursery) self.young_all else null) else self.all;
-            h.size = @intCast(@sizeOf(T));
+            h.size = @intCast(payload_bytes);
             h.kind = kind;
             @atomicStore(u8, &h.flags, (if (born_grey) header_marked else 0) |
                 (if (nursery) header_young else 0), .release);
@@ -1591,7 +1700,14 @@ pub fn Heap(comptime Binding: type) type {
                     }
                 }
             }
-            return @ptrCast(@alignCast(@as([*]u8, @ptrCast(h)) + header_stride));
+            return @ptrCast(@as([*]u8, @ptrCast(h)) + header_stride);
+        }
+
+        /// Publish one privately allocated header. The caller serializes
+        /// allocation metadata when required and supplies one marking-state
+        /// snapshot for the complete publication batch.
+        inline fn publishCellLocked(self: *Self, comptime T: type, kind: Kind, h: *Header, born_grey: bool, publish_binding: bool) *T {
+            return @ptrCast(@alignCast(self.publishSizedCellLocked(@sizeOf(T), kind, h, born_grey, publish_binding)));
         }
 
         /// Allocate a GC-managed cell of type `T` tagged `kind`. The returned
@@ -1612,15 +1728,45 @@ pub fn Heap(comptime Binding: type) type {
             // otherwise it remains lock-free.
             if (self.syncAllocMetadata()) self.lockAlloc();
             defer if (self.syncAllocMetadata()) self.unlockAlloc();
-            // Allocate-grey during an incremental mark: a cell created while
-            // marking is in progress is born marked AND queued for tracing, so it
-            // survives this cycle and — crucially — its *creation-time* field
-            // writes are caught when it is traced (the caller fully initializes
-            // the payload before the next safepoint, where the next `markStep`
-            // runs). This is what lets the embedder barrier only post-creation
-            // mutations instead of every initializing store. Children added after
-            // it is traced are caught by the insertion `writeBarrier`.
             return self.publishCellLocked(T, kind, h, self.marking.load(.acquire), true);
+        }
+
+        /// Allocate and initialize a GC-managed cell of type `T` in one call.
+        pub fn createInit(self: *Self, comptime T: type, kind: Kind, value: T) !*T {
+            const cell = try self.create(T, kind);
+            cell.* = value;
+            return cell;
+        }
+
+        /// Allocate a GC-managed cell of type `T` followed by `extra_bytes` of
+        /// contiguous uninitialized trailing storage (flexible array member
+        /// pattern for variable-length strings, inline slots, or bytecode).
+        /// The full `@sizeOf(T) + extra_bytes` extent is recorded in the cell
+        /// header for accounting, conservative scanning, sweep, and relocation.
+        pub fn createExtra(self: *Self, comptime T: type, extra_bytes: usize, kind: Kind) !*T {
+            comptime {
+                if (@alignOf(T) > 16)
+                    @compileError("zig-gc cell payload alignment exceeds 16 bytes");
+            }
+            const total = try cellAllocationBytesExtra(T, extra_bytes);
+            const payload_bytes = total - header_stride;
+            const slab = try self.allocateRawCellSlab(total);
+            const h: *Header = @ptrCast(@alignCast(slab.ptr));
+            if (self.syncAllocMetadata()) self.lockAlloc();
+            defer if (self.syncAllocMetadata()) self.unlockAlloc();
+            return @ptrCast(@alignCast(self.publishSizedCellLocked(payload_bytes, kind, h, self.marking.load(.acquire), true)));
+        }
+
+        /// Allocate a dynamically-sized GC-managed cell with `payload_bytes`
+        /// of 16-byte-aligned uninitialized storage.
+        pub fn createSized(self: *Self, payload_bytes: usize, kind: Kind) !*anyopaque {
+            if (payload_bytes > std.math.maxInt(u32)) return error.OutOfMemory;
+            const total = std.math.add(usize, header_stride, payload_bytes) catch return error.OutOfMemory;
+            const slab = try self.allocateRawCellSlab(total);
+            const h: *Header = @ptrCast(@alignCast(slab.ptr));
+            if (self.syncAllocMetadata()) self.lockAlloc();
+            defer if (self.syncAllocMetadata()) self.unlockAlloc();
+            return self.publishSizedCellLocked(payload_bytes, kind, h, self.marking.load(.acquire), true);
         }
 
         /// Allocate several same-kind cells privately, then publish the
@@ -1828,6 +1974,54 @@ pub fn Heap(comptime Binding: type) type {
             }
             if (!self.marking.load(.acquire)) return;
             self.incrementalBarrierHeader(child);
+        }
+
+        /// Batched write barrier for bulk element/property copies into one
+        /// `owner` (e.g. array splice, object clone). Checks nursery and
+        /// marking state once and cards an old owner at most once.
+        pub fn writeBarrierSlice(self: *Self, owner: ?*anyopaque, children: []const ?*anyopaque) void {
+            if (children.len == 0) return;
+            const nursery = self.isNurseryEnabled();
+            const is_marking = self.marking.load(.acquire);
+            if (!nursery and !is_marking) return;
+
+            var old_parent: ?*Header = null;
+            var owner_checked = false;
+            var owner_carded = false;
+            for (children) |child_opt| {
+                const ptr = child_opt orelse continue;
+                const child = self.headerForPayload(ptr) orelse continue;
+                if (nursery and !owner_carded and headerFlagLoad(child, header_young, .acquire)) {
+                    if (!owner_checked) {
+                        owner_checked = true;
+                        if (owner) |owner_ptr| {
+                            if (self.headerForPayload(owner_ptr)) |parent| {
+                                if (!headerFlagLoad(parent, header_young, .acquire)) {
+                                    old_parent = parent;
+                                } else {
+                                    // Young owner needs no remembered card for any child.
+                                    owner_carded = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!owner_carded) {
+                        if (old_parent) |parent| {
+                            self.rememberOwner(parent);
+                            owner_carded = true;
+                        } else if (headerFlagSetIfClear(child, header_remembered_target, .acq_rel)) {
+                            self.lockRemember();
+                            self.remembered_targets.append(self.aux, child) catch {
+                                headerFlagStore(child, header_remembered_target, false, .release);
+                                self.nursery_force_full.store(true, .release);
+                                if (self.marking.load(.acquire)) self.noteMarkWorkFailure();
+                            };
+                            self.unlockRemember();
+                        }
+                    }
+                }
+                if (is_marking) self.incrementalBarrierHeader(child);
+            }
         }
 
         /// Remember an old container whose weak slots changed. This does not mark
@@ -2891,7 +3085,7 @@ pub fn Heap(comptime Binding: type) type {
             if (self.parallel) self.lockAlloc();
             defer if (self.parallel) self.unlockAlloc();
             const pending = self.publicationTotals();
-            return self.bytes_live + pending.live_bytes >= self.threshold_bytes;
+            return (self.bytes_live +| pending.live_bytes +| self.external_bytes.load(.acquire)) >= self.threshold_bytes;
         }
 
         /// Whether tenured bytes alone have crossed the full-heap threshold.
@@ -2902,13 +3096,14 @@ pub fn Heap(comptime Binding: type) type {
         pub fn shouldCollectOld(self: *Self) bool {
             if (self.parallel) self.lockAlloc();
             defer if (self.parallel) self.unlockAlloc();
+            const ext = self.external_bytes.load(.acquire);
             if (self.isNurseryEnabled()) {
                 // Pending sharded bytes are all young, so they cancel out of
                 // `old = live - young`; skip scanning publication shards.
-                return self.bytes_live - self.young_bytes >= self.threshold_bytes;
+                return ((self.bytes_live - self.young_bytes) +| ext) >= self.threshold_bytes;
             }
             const pending = self.publicationTotals();
-            return self.bytes_live + pending.live_bytes >= self.threshold_bytes;
+            return (self.bytes_live +| pending.live_bytes +| ext) >= self.threshold_bytes;
         }
 
         /// Whether the nursery has reached its collection threshold, or a
@@ -3252,7 +3447,7 @@ pub fn Heap(comptime Binding: type) type {
             } else {
                 self.full_collections += 1;
                 self.last_full_collection_bytes = self.bytes_live;
-                self.threshold_bytes = @max(64 * 1024, doubledBytes(self.bytes_live));
+                self.threshold_bytes = self.nextFullThreshold(self.bytes_live +| self.external_bytes.load(.acquire));
             }
             if (!minor and (self.remembered_owners.items.len != 0 or self.remembered_targets.items.len != 0))
                 self.clearRemembered();
@@ -3392,6 +3587,7 @@ pub fn Heap(comptime Binding: type) type {
             self.payload_index_complete = true;
             self.live_cells = 0;
             self.bytes_live = 0;
+            self.external_bytes.store(0, .release);
             self.last_full_collection_bytes = 0;
             self.young_cells = 0;
             self.young_bytes = 0;
