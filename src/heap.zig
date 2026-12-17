@@ -18,6 +18,7 @@
 //!   fn hasWeakWork(ctx: *B) bool;
 //!   fn isWeakContainer(kind: Kind) bool;
 //!   fn isLeafKind(kind: Kind) bool;
+//!   fn needsFinalize(kind: Kind) bool;
 //!   fn freeCellStorageBatch(ctx: *B, total: usize, allocations: []*anyopaque) void;
 //!   fn allocateCellBatch(ctx: *B, total: usize, out: []*anyopaque) usize;
 //!   fn recoverAllocationFailure(ctx: *B) bool;
@@ -2050,6 +2051,7 @@ pub fn Heap(comptime Binding: type) type {
             h: *Header,
             born_grey: bool,
             publish_binding: bool,
+            stable_id: StableCellId,
         ) *anyopaque {
             const total = header_stride + payload_bytes;
             // Field-wise init (not a struct literal) so packed flags are written
@@ -2062,7 +2064,7 @@ pub fn Heap(comptime Binding: type) type {
             // `magic`/`next`/`size`/`kind` are only read at that finish (or by
             // sweep under `alloc_lock`), so they need no atomic.
             h.magic = header_magic;
-            h.stable_id = allocateStableCellId();
+            h.stable_id = stable_id;
             const owned_enumeration = self.bindingEnumeratesOwnedCells();
             const nursery = self.isNurseryEnabled();
             h.next = if (owned_enumeration) (if (nursery) self.young_all else null) else self.all;
@@ -2110,8 +2112,16 @@ pub fn Heap(comptime Binding: type) type {
         /// Publish one privately allocated header. The caller serializes
         /// allocation metadata when required and supplies one marking-state
         /// snapshot for the complete publication batch.
-        inline fn publishCellLocked(self: *Self, comptime T: type, kind: Kind, h: *Header, born_grey: bool, publish_binding: bool) *T {
-            return @ptrCast(@alignCast(self.publishSizedCellLocked(@sizeOf(T), kind, h, born_grey, publish_binding)));
+        inline fn publishCellLocked(
+            self: *Self,
+            comptime T: type,
+            kind: Kind,
+            h: *Header,
+            born_grey: bool,
+            publish_binding: bool,
+            stable_id: StableCellId,
+        ) *T {
+            return @ptrCast(@alignCast(self.publishSizedCellLocked(@sizeOf(T), kind, h, born_grey, publish_binding, stable_id)));
         }
 
         /// Allocate a GC-managed cell of type `T` tagged `kind`. The returned
@@ -2132,7 +2142,7 @@ pub fn Heap(comptime Binding: type) type {
             // otherwise it remains lock-free.
             if (self.syncAllocMetadata()) self.lockAlloc();
             defer if (self.syncAllocMetadata()) self.unlockAlloc();
-            return self.publishCellLocked(T, kind, h, self.marking.load(.acquire), true);
+            return self.publishCellLocked(T, kind, h, self.marking.load(.acquire), true, allocateStableCellId());
         }
 
         /// Allocate and initialize a GC-managed cell of type `T` in one call.
@@ -2158,7 +2168,7 @@ pub fn Heap(comptime Binding: type) type {
             const h: *Header = @ptrCast(@alignCast(slab.ptr));
             if (self.syncAllocMetadata()) self.lockAlloc();
             defer if (self.syncAllocMetadata()) self.unlockAlloc();
-            return @ptrCast(@alignCast(self.publishSizedCellLocked(payload_bytes, kind, h, self.marking.load(.acquire), true)));
+            return @ptrCast(@alignCast(self.publishSizedCellLocked(payload_bytes, kind, h, self.marking.load(.acquire), true, allocateStableCellId())));
         }
 
         /// Allocate a dynamically-sized GC-managed cell with `payload_bytes`
@@ -2170,7 +2180,7 @@ pub fn Heap(comptime Binding: type) type {
             const h: *Header = @ptrCast(@alignCast(slab.ptr));
             if (self.syncAllocMetadata()) self.lockAlloc();
             defer if (self.syncAllocMetadata()) self.unlockAlloc();
-            return self.publishSizedCellLocked(payload_bytes, kind, h, self.marking.load(.acquire), true);
+            return self.publishSizedCellLocked(payload_bytes, kind, h, self.marking.load(.acquire), true, allocateStableCellId());
         }
 
         /// Allocate several same-kind cells privately, then publish the
@@ -2319,13 +2329,14 @@ pub fn Heap(comptime Binding: type) type {
                 return out.len;
             } else {
                 const born_grey = self.marking.load(.acquire);
+                const id_base = allocateStableCellIdRange(out.len);
                 if (self.payload_index_enabled and !self.bindingUsesOwnedCellStorage(total)) {
                     if (std.math.cast(u32, out.len)) |n|
                         self.payload_index.ensureUnusedCapacity(self.backing, n) catch {};
                 }
-                for (out) |payload| {
+                for (out, 0..) |payload, i| {
                     const h = headerOf(payload);
-                    const published = self.publishCellLocked(T, kind, h, born_grey, false);
+                    const published = self.publishCellLocked(T, kind, h, born_grey, false, .init(id_base + i));
                     std.debug.assert(published == payload);
                 }
             }
@@ -2405,7 +2416,8 @@ pub fn Heap(comptime Binding: type) type {
 
         /// Batched write barrier for bulk element/property copies into one
         /// `owner` (e.g. array splice, object clone). Checks nursery and
-        /// marking state once and cards an old owner at most once.
+        /// marking state once, short-circuits in O(1) when an owner needs no
+        /// card and marking is inactive, and cards an old owner at most once.
         pub fn writeBarrierSlice(self: *Self, owner: ?*anyopaque, children: []const ?*anyopaque) void {
             if (children.len == 0) return;
             const nursery = self.isNurseryEnabled();
@@ -2415,39 +2427,72 @@ pub fn Heap(comptime Binding: type) type {
             var old_parent: ?*Header = null;
             var owner_checked = false;
             var owner_carded = false;
+            if (nursery) {
+                if (owner) |owner_ptr| {
+                    owner_checked = true;
+                    if (self.headerForPayload(owner_ptr)) |parent| {
+                        const pflags = @atomicLoad(u8, &parent.flags, .acquire);
+                        if (self.isBarrierOwnerOld(pflags)) {
+                            old_parent = parent;
+                            if ((pflags & header_remembered_owner) != 0) owner_carded = true;
+                        } else {
+                            owner_carded = true;
+                        }
+                    }
+                    if (owner_carded and !is_marking) return;
+                }
+            }
             for (children) |child_opt| {
                 const ptr = child_opt orelse continue;
                 const child = self.headerForPayload(ptr) orelse continue;
                 if (nursery and !owner_carded and self.isBarrierChildYoung(@atomicLoad(u8, &child.flags, .acquire))) {
                     if (!owner_checked) {
                         owner_checked = true;
-                        if (owner) |owner_ptr| {
-                            if (self.headerForPayload(owner_ptr)) |parent| {
-                                const pflags = @atomicLoad(u8, &parent.flags, .acquire);
-                                if (self.isBarrierOwnerOld(pflags)) {
-                                    old_parent = parent;
-                                    if ((pflags & header_remembered_owner) != 0) owner_carded = true;
-                                } else {
-                                    // Young owner needs no remembered card for any child.
-                                    owner_carded = true;
-                                }
-                            }
-                        }
                     }
-                    if (!owner_carded) {
-                        if (old_parent) |parent| {
-                            self.rememberOwner(parent);
-                            owner_carded = true;
-                        } else if (headerFlagSetIfClear(child, header_remembered_target, .acq_rel)) {
-                            self.lockRemember();
-                            self.remembered_targets.append(self.aux, child) catch {
-                                headerFlagStore(child, header_remembered_target, false, .release);
-                                self.nursery_force_full.store(true, .release);
-                                if (self.marking.load(.acquire)) self.noteMarkWorkFailure();
-                            };
-                            self.unlockRemember();
-                        }
+                    if (old_parent) |parent| {
+                        self.rememberOwner(parent);
+                        owner_carded = true;
+                        if (!is_marking) return;
+                    } else if (headerFlagSetIfClear(child, header_remembered_target, .acq_rel)) {
+                        self.lockRemember();
+                        self.remembered_targets.append(self.aux, child) catch {
+                            headerFlagStore(child, header_remembered_target, false, .release);
+                            self.nursery_force_full.store(true, .release);
+                            if (self.marking.load(.acquire)) self.noteMarkWorkFailure();
+                        };
+                        self.unlockRemember();
                     }
+                }
+                if (is_marking) self.incrementalBarrierHeader(child);
+            }
+        }
+
+        /// Fast batched write barrier for exact managed `owner` and `children`
+        /// payloads (no `headerForPayload` lookups). Short-circuits in O(1)
+        /// when marking is inactive and `owner` is young or already carded.
+        pub fn writeBarrierSliceManaged(self: *Self, owner: *anyopaque, children: []const ?*anyopaque) void {
+            if (children.len == 0) return;
+            const nursery = self.isNurseryEnabled();
+            const is_marking = self.marking.load(.acquire);
+            if (!nursery and !is_marking) return;
+
+            var parent: *Header = undefined;
+            var need_card = false;
+            if (nursery) {
+                parent = headerOf(owner);
+                std.debug.assert(parent.magic == header_magic);
+                const pflags = @atomicLoad(u8, &parent.flags, .acquire);
+                need_card = self.isBarrierOwnerOld(pflags) and (pflags & header_remembered_owner) == 0;
+                if (!need_card and !is_marking) return;
+            }
+            for (children) |child_opt| {
+                const ptr = child_opt orelse continue;
+                const child = headerOf(ptr);
+                std.debug.assert(child.magic == header_magic);
+                if (need_card and self.isBarrierChildYoung(@atomicLoad(u8, &child.flags, .acquire))) {
+                    self.rememberOwner(parent);
+                    need_card = false;
+                    if (!is_marking) return;
                 }
                 if (is_marking) self.incrementalBarrierHeader(child);
             }
@@ -2474,6 +2519,19 @@ pub fn Heap(comptime Binding: type) type {
             const is_marking = self.marking.load(.acquire);
             if (!nursery and !is_marking) return;
             const child_ptr = cell orelse return;
+            var resolved_parent: ?*Header = null;
+            var parent_resolved = false;
+            if (nursery and !is_marking and (!debug_build or !@hasDecl(Binding, "classifyConservativeInterior"))) {
+                if (owner) |owner_ptr| {
+                    parent_resolved = true;
+                    if (self.headerForPayload(owner_ptr)) |parent| {
+                        const pflags = @atomicLoad(u8, &parent.flags, .acquire);
+                        if (!self.isBarrierOwnerOld(pflags) or (pflags & header_remembered_owner) != 0)
+                            return;
+                        resolved_parent = parent;
+                    }
+                }
+            }
             const child = self.headerForPayload(child_ptr) orelse {
                 if (nursery and debug_build) {
                     if (self.bindingClassifyConservativeInterior(@intFromPtr(child_ptr))) |ownership| switch (ownership) {
@@ -2488,7 +2546,13 @@ pub fn Heap(comptime Binding: type) type {
             };
             const child_flags = @atomicLoad(u8, &child.flags, .acquire);
             if (nursery and self.isBarrierChildYoung(child_flags)) {
-                self.rememberYoungChild(owner, child);
+                if (resolved_parent) |parent| {
+                    self.rememberOwner(parent);
+                } else if (parent_resolved) {
+                    self.rememberYoungChild(null, child);
+                } else {
+                    self.rememberYoungChild(owner, child);
+                }
             }
             if (is_marking) {
                 self.incrementalBarrierHeader(child);
@@ -2915,7 +2979,7 @@ pub fn Heap(comptime Binding: type) type {
                     self.sweep_survivors_tail = h;
                 } else {
                     self.bindingUnpublishCellAllocation(h, total);
-                    Binding.finalize(self.ctx, payloadOf(h), h.kind);
+                    if (bindingNeedsFinalize(h.kind)) Binding.finalize(self.ctx, payloadOf(h), h.kind);
                     self.unindexPayloadLocked(h);
                     h.magic = 0;
                     reclaimed_cells += 1;
@@ -3664,6 +3728,11 @@ pub fn Heap(comptime Binding: type) type {
             return false;
         }
 
+        inline fn bindingNeedsFinalize(kind: Kind) bool {
+            if (comptime @hasDecl(Binding, "needsFinalize")) return Binding.needsFinalize(kind);
+            return true;
+        }
+
         /// Drop every remembered owner that this minor cycle proved holds no
         /// strong or weak reference to a cell that stays young. Its next young
         /// referent arrives through an owner barrier, which re-cards it. Kinds
@@ -4329,7 +4398,7 @@ pub fn Heap(comptime Binding: type) type {
                     // Stop owned classifiers from returning this slot before
                     // finalization clears side state or its header is reused.
                     self.bindingUnpublishCellAllocation(h, total);
-                    Binding.finalize(self.ctx, payloadOf(h), h.kind);
+                    if (bindingNeedsFinalize(h.kind)) Binding.finalize(self.ctx, payloadOf(h), h.kind);
                     self.unindexPayloadLocked(h);
                     // Slab ownership outlives a freed slot. Clear the live-cell
                     // witness before returning storage so a stale payload cannot
@@ -4511,7 +4580,7 @@ pub fn Heap(comptime Binding: type) type {
             while (cells.next()) |h| {
                 const total = header_stride + headerPayloadSize(h);
                 self.bindingUnpublishCellAllocation(h, total);
-                Binding.finalize(self.ctx, payloadOf(h), h.kind);
+                if (bindingNeedsFinalize(h.kind)) Binding.finalize(self.ctx, payloadOf(h), h.kind);
                 h.magic = 0;
                 if (free_cell_storage) {
                     if (@hasDecl(Binding, "freeCellStorageBatch")) {
