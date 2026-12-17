@@ -153,20 +153,28 @@ pub fn RelocationVisitor(comptime Kind: type) type {
         const Record = RelocationRecord(Kind);
         records: []const Record,
         index: *const std.AutoHashMapUnmanaged(usize, usize),
+        min_old: usize = 0,
+        max_old: usize = std.math.maxInt(usize),
 
         pub fn resolve(self: *const @This(), old_payload: *anyopaque) *anyopaque {
-            const record_index = self.index.get(@intFromPtr(old_payload)) orelse return old_payload;
+            const addr = @intFromPtr(old_payload);
+            if (addr < self.min_old or addr > self.max_old) return old_payload;
+            const record_index = self.index.get(addr) orelse return old_payload;
             const record = &self.records[record_index];
             std.debug.assert(record.old_payload == old_payload);
             return record.new_payload;
         }
 
         pub fn moved(self: *const @This(), old_payload: *anyopaque) bool {
-            return self.index.contains(@intFromPtr(old_payload));
+            const addr = @intFromPtr(old_payload);
+            if (addr < self.min_old or addr > self.max_old) return false;
+            return self.index.contains(addr);
         }
 
         pub fn stableId(self: *const @This(), old_payload: *anyopaque) ?StableCellId {
-            const record_index = self.index.get(@intFromPtr(old_payload)) orelse return null;
+            const addr = @intFromPtr(old_payload);
+            if (addr < self.min_old or addr > self.max_old) return null;
+            const record_index = self.index.get(addr) orelse return null;
             return self.records[record_index].id;
         }
     };
@@ -494,6 +502,8 @@ pub fn Heap(comptime Binding: type) type {
         nursery_enabled: bool = false,
         moving_nursery_enabled: bool = false,
         moving_minor_cycle: bool = false,
+        minor_survivors: std.ArrayListUnmanaged(*Header) = .empty,
+        minor_survivors_complete: bool = true,
         collection_kind: CollectionKind = .full,
         remembered_owners: std.ArrayListUnmanaged(*Header) = .empty,
         remembered_targets: std.ArrayListUnmanaged(*Header) = .empty,
@@ -2144,6 +2154,65 @@ pub fn Heap(comptime Binding: type) type {
             return self.compactSelectedCells(.binding);
         }
 
+        fn repairHeaderList(head: *?*Header, visitor: *const RelocationVisitorType) void {
+            const first = head.* orelse return;
+            var resolved_cur = headerOf(visitor.resolve(payloadOf(first)));
+            head.* = resolved_cur;
+            var old_cursor: ?*Header = first;
+            while (old_cursor) |old_header| {
+                const old_next = old_header.next;
+                if (old_next) |next| {
+                    const resolved_next = headerOf(visitor.resolve(payloadOf(next)));
+                    resolved_cur.next = resolved_next;
+                    resolved_cur = resolved_next;
+                } else {
+                    resolved_cur.next = null;
+                }
+                old_cursor = old_next;
+            }
+        }
+
+        fn selectRelocationCandidate(
+            self: *Self,
+            selection: RelocationSelection,
+            old_header: *Header,
+            records: *std.ArrayListUnmanaged(RelocationRecordType),
+            index: *std.AutoHashMapUnmanaged(usize, usize),
+            min_old: *usize,
+            max_old: *usize,
+            moved_bytes: *usize,
+        ) bool {
+            const old_payload = payloadOf(old_header);
+            const selected = switch (selection) {
+                .binding => Binding.canRelocate(self.ctx, old_payload, old_header.kind),
+                .minor_survivor => headerFlagLoad(old_header, header_minor_survivor, .monotonic) and
+                    (if (@hasDecl(Binding, "canRelocateYoung"))
+                        Binding.canRelocateYoung(self.ctx, old_payload, old_header.kind)
+                    else
+                        Binding.canRelocate(self.ctx, old_payload, old_header.kind)),
+            };
+            if (!selected) return true;
+            const total = header_stride + headerPayloadSize(old_header);
+            const new_header = self.reserveRelocationCell(total) orelse return false;
+            std.debug.assert(new_header != @as(*anyopaque, @ptrCast(old_header)));
+            std.debug.assert(@intFromPtr(new_header) % 16 == 0);
+            const new_payload = payloadOf(@ptrCast(@alignCast(new_header)));
+            const record_index = records.items.len;
+            const old_addr = @intFromPtr(old_payload);
+            records.appendAssumeCapacity(.{
+                .id = old_header.stable_id,
+                .kind = old_header.kind,
+                .size = headerPayloadSize(old_header),
+                .old_payload = old_payload,
+                .new_payload = new_payload,
+            });
+            index.putAssumeCapacity(old_addr, record_index);
+            if (old_addr < min_old.*) min_old.* = old_addr;
+            if (old_addr > max_old.*) max_old.* = old_addr;
+            moved_bytes.* += total;
+            return true;
+        }
+
         fn compactSelectedCells(self: *Self, selection: RelocationSelection) CompactionResult {
             if (comptime !supports_relocation) return .{ .status = .unsupported };
             std.debug.assert(!self.marking.load(.acquire));
@@ -2154,51 +2223,60 @@ pub fn Heap(comptime Binding: type) type {
             const reopen_shards = self.closeAndFoldPublicationShards();
             defer if (reopen_shards) self.reopenShardedPublication();
 
+            const candidate_bound = switch (selection) {
+                .binding => self.live_cells,
+                .minor_survivor => self.last_minor_survived_cells,
+            };
+            if (candidate_bound == 0) return .{ .status = .no_candidates };
+
             var records: std.ArrayListUnmanaged(RelocationRecordType) = .empty;
             defer records.deinit(self.aux);
             var index: std.AutoHashMapUnmanaged(usize, usize) = .empty;
             defer index.deinit(self.aux);
-            records.ensureTotalCapacity(self.aux, self.live_cells) catch
+            records.ensureTotalCapacity(self.aux, candidate_bound) catch
                 return .{ .status = .out_of_memory };
-            const index_capacity = std.math.cast(u32, self.live_cells) orelse
+            const index_capacity = std.math.cast(u32, candidate_bound) orelse
                 return .{ .status = .out_of_memory };
             index.ensureTotalCapacity(self.aux, index_capacity) catch
                 return .{ .status = .out_of_memory };
 
             var moved_bytes: usize = 0;
-            var cells = self.cellIterator();
-            while (cells.next()) |old_header| {
-                const old_payload = payloadOf(old_header);
-                const selected = switch (selection) {
-                    .binding => Binding.canRelocate(self.ctx, old_payload, old_header.kind),
-                    .minor_survivor => headerFlagLoad(old_header, header_minor_survivor, .monotonic) and
-                        (if (@hasDecl(Binding, "canRelocateYoung"))
-                            Binding.canRelocateYoung(self.ctx, old_payload, old_header.kind)
-                        else
-                            Binding.canRelocate(self.ctx, old_payload, old_header.kind)),
-                };
-                if (!selected) continue;
-                const total = header_stride + headerPayloadSize(old_header);
-                const new_header = self.reserveRelocationCell(total) orelse {
+            var min_old: usize = std.math.maxInt(usize);
+            var max_old: usize = 0;
+            if (selection == .minor_survivor and self.minor_survivors_complete) {
+                for (self.minor_survivors.items) |old_header| {
+                    if (!self.selectRelocationCandidate(selection, old_header, &records, &index, &min_old, &max_old, &moved_bytes)) {
+                        for (records.items) |record|
+                            self.releaseRelocationReservation(headerOf(record.new_payload), header_stride + record.size);
+                        return .{ .status = .out_of_memory };
+                    }
+                }
+            } else {
+                var cells = self.cellIterator();
+                while (cells.next()) |old_header| {
+                    if (!self.selectRelocationCandidate(selection, old_header, &records, &index, &min_old, &max_old, &moved_bytes)) {
+                        for (records.items) |record|
+                            self.releaseRelocationReservation(headerOf(record.new_payload), header_stride + record.size);
+                        return .{ .status = .out_of_memory };
+                    }
+                }
+            }
+            if (records.items.len == 0) return .{ .status = .no_candidates };
+
+            // Pre-reserve payload_index capacity before mutating any graph
+            // state so commit-time re-indexing stays infallible.
+            if (self.payload_index_enabled and !self.bindingAllCellsUseOwnedStorage()) {
+                const need = std.math.cast(u32, records.items.len) orelse {
                     for (records.items) |record|
                         self.releaseRelocationReservation(headerOf(record.new_payload), header_stride + record.size);
                     return .{ .status = .out_of_memory };
                 };
-                std.debug.assert(new_header != @as(*anyopaque, @ptrCast(old_header)));
-                std.debug.assert(@intFromPtr(new_header) % 16 == 0);
-                const new_payload = payloadOf(@ptrCast(@alignCast(new_header)));
-                const record_index = records.items.len;
-                records.appendAssumeCapacity(.{
-                    .id = old_header.stable_id,
-                    .kind = old_header.kind,
-                    .size = headerPayloadSize(old_header),
-                    .old_payload = old_payload,
-                    .new_payload = new_payload,
-                });
-                index.putAssumeCapacity(@intFromPtr(old_payload), record_index);
-                moved_bytes += total;
+                self.payload_index.ensureUnusedCapacity(self.backing, need) catch {
+                    for (records.items) |record|
+                        self.releaseRelocationReservation(headerOf(record.new_payload), header_stride + record.size);
+                    return .{ .status = .out_of_memory };
+                };
             }
-            if (records.items.len == 0) return .{ .status = .no_candidates };
 
             for (records.items) |*record| {
                 const total = header_stride + record.size;
@@ -2208,7 +2286,12 @@ pub fn Heap(comptime Binding: type) type {
                 record.state = .copied;
             }
 
-            const visitor = RelocationVisitorType{ .records = records.items, .index = &index };
+            const visitor = RelocationVisitorType{
+                .records = records.items,
+                .index = &index,
+                .min_old = min_old,
+                .max_old = max_old,
+            };
             Binding.relocateRoots(self.ctx, &visitor);
             // Pinned cells can still point at moved cells, so rewrite the
             // complete live graph. Moved cells are visited at their copied
@@ -2222,31 +2305,19 @@ pub fn Heap(comptime Binding: type) type {
             for (records.items) |*record| record.state = .rewritten;
 
             // Repair the intrusive list(s) before freeing any old header.
-            var old_cursor = self.all;
-            while (old_cursor) |old_header| {
-                const old_next = old_header.next;
-                const current_payload = visitor.resolve(payloadOf(old_header));
-                const current_header = headerOf(current_payload);
-                current_header.next = if (old_next) |next|
-                    headerOf(visitor.resolve(payloadOf(next)))
-                else
-                    null;
-                old_cursor = old_next;
-            }
-            if (self.all) |old_head| self.all = headerOf(visitor.resolve(payloadOf(old_head)));
+            repairHeaderList(&self.all, &visitor);
+            repairHeaderList(&self.young_all, &visitor);
 
-            var old_young_cursor = self.young_all;
-            while (old_young_cursor) |old_header| {
-                const old_next = old_header.next;
-                const current_payload = visitor.resolve(payloadOf(old_header));
-                const current_header = headerOf(current_payload);
-                current_header.next = if (old_next) |next|
-                    headerOf(visitor.resolve(payloadOf(next)))
-                else
-                    null;
-                old_young_cursor = old_next;
+            if (selection == .minor_survivor and self.minor_survivors_complete) {
+                // Clear survivor flags on pinned (unmoved) minor survivors
+                // before commit frees moved old headers, so `minor_survivors`
+                // never retains dangling pointers into freed storage.
+                for (self.minor_survivors.items) |header| {
+                    if (!visitor.moved(payloadOf(header)))
+                        headerFlagClearPlain(header, header_minor_survivor);
+                }
+                self.minor_survivors.clearRetainingCapacity();
             }
-            if (self.young_all) |old_head| self.young_all = headerOf(visitor.resolve(payloadOf(old_head)));
 
             for (records.items) |record| {
                 const old_header = headerOf(record.old_payload);
@@ -2259,7 +2330,7 @@ pub fn Heap(comptime Binding: type) type {
                 old_header.magic = 0;
                 self.commitRelocationCell(old_header, new_header, total);
                 if (selection == .minor_survivor)
-                    headerFlagStore(new_header, header_minor_survivor, false, .release);
+                    headerFlagClearPlain(new_header, header_minor_survivor);
             }
             if (comptime relocation_verify_hooks == 2) {
                 // Forwarding records are still live, while the binding's
@@ -2507,9 +2578,19 @@ pub fn Heap(comptime Binding: type) type {
         }
 
         fn clearMinorSurvivorFlags(self: *Self) void {
-            var cells = self.cellIterator();
-            while (cells.next()) |header|
-                headerFlagStore(header, header_minor_survivor, false, .monotonic);
+            if (self.minor_survivors_complete) {
+                for (self.minor_survivors.items) |header| {
+                    if (header.magic == header_magic)
+                        headerFlagClearPlain(header, header_minor_survivor);
+                }
+            } else {
+                var cells = self.cellIterator();
+                while (cells.next()) |header|
+                    headerFlagClearPlain(header, header_minor_survivor);
+            }
+            self.minor_survivors.clearRetainingCapacity();
+            self.minor_survivors_complete = true;
+            self.trimEmptyScratchList(*Header, &self.minor_survivors);
         }
 
         // ---- Concurrent marking (M3) -------------------------------------
@@ -3017,6 +3098,10 @@ pub fn Heap(comptime Binding: type) type {
             if (minor) self.pruneRememberedOwnersAfterMinorTrace();
 
             // 4. sweep the white cells.
+            if (minor and self.moving_minor_cycle) {
+                self.minor_survivors.clearRetainingCapacity();
+                self.minor_survivors_complete = true;
+            }
             var cycle_young_bytes: usize = 0;
             var cycle_reclaimed_young_bytes: usize = 0;
             var cycle_reclaimed_cells: usize = 0;
@@ -3058,6 +3143,11 @@ pub fn Heap(comptime Binding: type) type {
                         const next_age = h.age + 1;
                         const promote = !minor or next_age >= self.tenuring_age;
                         const set_survivor = minor and self.moving_minor_cycle;
+                        if (set_survivor and self.minor_survivors_complete) {
+                            self.minor_survivors.append(self.aux, h) catch {
+                                self.minor_survivors_complete = false;
+                            };
+                        }
                         if (!self.parallel) {
                             var updated = flags & ~header_young_edge;
                             if (set_survivor) updated |= header_minor_survivor;
@@ -3309,6 +3399,7 @@ pub fn Heap(comptime Binding: type) type {
             self.weak_slots.deinit(self.aux);
             self.weak_atomic_slots.deinit(self.aux);
             self.weak_containers.deinit(self.aux);
+            self.minor_survivors.deinit(self.aux);
             self.addr_index.deinit(self.aux);
             self.barrier_buf.deinit(self.aux);
             self.born_concurrent.deinit(self.aux);
