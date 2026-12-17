@@ -518,8 +518,9 @@ pub fn Heap(comptime Binding: type) type {
         mark_overflow: std.atomic.Value(bool) = .init(false),
         /// Number of worker threads used for stop-the-world full marking
         /// (`1` = single-threaded default; values `> 1` fan out large graphs
-        /// across thread-local mark stacks with work-packet sharing).
+        /// across a persistent Futex-parked worker pool with retained stacks).
         mark_threads: usize = 1,
+        mark_pool: ?*MarkPool = null,
         /// True during a *concurrent* mark (M3): the marker runs on its own
         /// thread while mutators keep executing. The mark-claim then uses an
         /// atomic compare-and-set on the cell's mark bit (so marker and mutator
@@ -578,7 +579,8 @@ pub fn Heap(comptime Binding: type) type {
         /// pay for it) and reused for the rest of that collection's mark phase,
         /// which neither allocates nor frees cells. See `headerForInteriorAddress`.
         addr_index: std.ArrayListUnmanaged(AddrEntry) = .empty,
-        addr_index_built: bool = false,
+        addr_index_built: std.atomic.Value(bool) = .init(false),
+        addr_index_lock: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
 
         const AddrEntry = struct { start: usize, end: usize, header: *Header };
         const CollectionKind = enum { full, minor };
@@ -955,6 +957,7 @@ pub fn Heap(comptime Binding: type) type {
             std.debug.assert(self.remembered_owners.capacity == 0);
             std.debug.assert(self.remembered_targets.capacity == 0);
             std.debug.assert(self.addr_index.capacity == 0);
+            std.debug.assert(self.mark_pool == null);
             self.aux = aux;
         }
 
@@ -976,7 +979,11 @@ pub fn Heap(comptime Binding: type) type {
         /// be thread-safe (e.g. `std.heap.page_allocator` or `c_allocator`).
         pub fn setMarkThreads(self: *Self, threads: usize) void {
             std.debug.assert(!self.marking.load(.acquire));
-            self.mark_threads = @max(threads, 1);
+            const clamped = @max(threads, 1);
+            if (clamped != self.mark_threads) {
+                self.destroyMarkPool();
+                self.mark_threads = clamped;
+            }
         }
 
         pub fn setMarkOverflowRecoveryEnabled(self: *Self, enabled: bool) void {
@@ -1372,7 +1379,15 @@ pub fn Heap(comptime Binding: type) type {
             defer if (reopen_shards and !self.marking.load(.acquire)) self.reopenShardedPublication();
 
             const header_bytes = self.live_cells *| header_stride;
-            const mark_stack_bytes = self.mark_stack.capacity *| @sizeOf(*Header);
+            var mark_stack_bytes = self.mark_stack.capacity *| @sizeOf(*Header);
+            if (self.mark_pool) |pool| {
+                for (pool.workers[0..pool.worker_count]) |*w| {
+                    mark_stack_bytes +|= (w.local_stack.capacity +|
+                        w.local_weak_slots.capacity +|
+                        w.local_weak_atomic_slots.capacity +|
+                        w.local_weak_containers.capacity) *| @sizeOf(*Header);
+                }
+            }
             self.lockWeak();
             const weak_scratch_bytes = (self.weak_slots.capacity *| @sizeOf(*?*anyopaque)) +|
                 (self.weak_atomic_slots.capacity *| @sizeOf(*std.atomic.Value(?*anyopaque))) +|
@@ -1516,7 +1531,7 @@ pub fn Heap(comptime Binding: type) type {
             defer state.parents.deinit(allocator);
 
             var pv = PathVisitor{ .state = &state, .heap = self };
-            self.addr_index_built = false;
+            self.addr_index_built.store(false, .release);
             Binding.traceRoots(self.ctx, &pv);
             if (state.err) |e| return e;
 
@@ -1970,9 +1985,18 @@ pub fn Heap(comptime Binding: type) type {
             // Lazily build the address-sorted index on first use within a
             // collection (reset by `collect`). The mark phase never allocates or
             // frees cells, so a snapshot stays valid for the whole phase.
-            if (!self.addr_index_built) {
+            // Double-checked locking makes lazy construction TSan-clean when
+            // parallel STW marking workers trace conservative words.
+            if (!self.addr_index_built.load(.acquire)) {
                 if (self.markWorkPublicationFailed()) return null;
-                if (!self.buildAddrIndex()) return null;
+                spinLockAcquire(&self.addr_index_lock);
+                if (!self.addr_index_built.load(.acquire)) {
+                    const ok = self.buildAddrIndex();
+                    spinLockRelease(&self.addr_index_lock);
+                    if (!ok) return null;
+                } else {
+                    spinLockRelease(&self.addr_index_lock);
+                }
             }
             const items = self.addr_index.items;
             // Disjoint extents sorted by `start`: reject out-of-range stack
@@ -2026,7 +2050,7 @@ pub fn Heap(comptime Binding: type) type {
                     return a.start < b.start;
                 }
             }.lessThan);
-            self.addr_index_built = true;
+            self.addr_index_built.store(true, .release);
             return true;
         }
 
@@ -2821,7 +2845,7 @@ pub fn Heap(comptime Binding: type) type {
             self.weak_slots.clearRetainingCapacity();
             self.weak_atomic_slots.clearRetainingCapacity();
             self.unlockWeak();
-            self.addr_index_built = false;
+            self.addr_index_built.store(false, .release);
             self.marking.store(true, .release);
             self.publishCollectionPhase(.full_trace_begin);
             var v = VisitorFor(.full_stw){ .heap = self };
@@ -3065,177 +3089,172 @@ pub fn Heap(comptime Binding: type) type {
             self.finishMarkingInternal(false);
         }
 
-        fn drainMarkStackParallel(self: *Self) void {
-            const max_workers = 16;
-            const worker_count = @min(self.mark_threads, max_workers);
+        const max_mark_workers = 16;
 
-            const SharedPool = struct {
-                lock: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
-                idle_count: std.atomic.Value(usize) align(std.atomic.cache_line) = .init(0),
-                oom: std.atomic.Value(bool) = .init(false),
-                shared_stack: std.ArrayListUnmanaged(*Header) = .empty,
-                active_workers: usize = 0,
-                done: bool = false,
-                worker_count: usize,
-            };
+        const ParallelWorker = struct {
+            const W = @This();
+            heap: *Self,
+            pool: *MarkPool,
+            local_stack: std.ArrayListUnmanaged(*Header) = .empty,
+            local_weak_slots: std.ArrayListUnmanaged(*?*anyopaque) = .empty,
+            local_weak_atomic_slots: std.ArrayListUnmanaged(*std.atomic.Value(?*anyopaque)) = .empty,
+            local_weak_containers: std.ArrayListUnmanaged(*Header) = .empty,
+            local_marked: usize = 0,
 
-            const ParallelWorker = struct {
-                const W = @This();
+            const ParallelVisitor = struct {
+                const PV = @This();
+                worker: *W,
                 heap: *Self,
-                pool: *SharedPool,
-                local_stack: std.ArrayListUnmanaged(*Header) = .empty,
-                local_weak_slots: std.ArrayListUnmanaged(*?*anyopaque) = .empty,
-                local_weak_atomic_slots: std.ArrayListUnmanaged(*std.atomic.Value(?*anyopaque)) = .empty,
-                local_weak_containers: std.ArrayListUnmanaged(*Header) = .empty,
-                local_marked: usize = 0,
+                oom: bool = false,
+                young_edge: bool = false,
 
-                const ParallelVisitor = struct {
-                    const PV = @This();
-                    worker: *W,
-                    heap: *Self,
-                    oom: bool = false,
-                    young_edge: bool = false,
-
-                    inline fn markHeader(pv: *PV, h: *Header) void {
-                        if (!headerFlagSetIfClear(h, header_marked, .acq_rel)) return;
-                        pv.worker.local_marked += 1;
-                        if (!isLeafKind(h.kind)) {
-                            pv.worker.local_stack.append(pv.heap.aux, h) catch {
-                                pv.oom = true;
-                                pv.worker.pool.oom.store(true, .release);
-                            };
-                        }
-                    }
-
-                    pub fn mark(pv: *PV, cell: ?*anyopaque) void {
-                        const p = cell orelse return;
-                        pv.markNonNull(p);
-                    }
-                    pub inline fn markNonNull(pv: *PV, cell: *anyopaque) void {
-                        const h = Self.headerOf(cell);
-                        if (h.magic != header_magic) std.debug.panic("GC mark of non-GC cell at 0x{x}", .{@intFromPtr(cell)});
-                        pv.markHeader(h);
-                    }
-                    pub fn markSlice(pv: *PV, cells: []const ?*anyopaque) void {
-                        for (cells, 0..) |cell, i| {
-                            if (i + 2 < cells.len) {
-                                if (cells[i + 2]) |ahead|
-                                    @prefetch(Self.headerOf(ahead), .{ .rw = .read, .locality = 1 });
-                            }
-                            if (cell) |p| pv.markNonNull(p);
-                        }
-                    }
-                    pub fn markProperty(pv: *PV, name: []const u8, cell: ?*anyopaque) void {
-                        const p = cell orelse return;
-                        const h = Self.headerOf(p);
-                        if (h.magic != header_magic) std.debug.panic("GC mark of non-GC cell at 0x{x} from property {s}", .{ @intFromPtr(p), name });
-                        pv.markHeader(h);
-                    }
-                    pub fn markIndex(pv: *PV, index: usize, cell: ?*anyopaque) void {
-                        const p = cell orelse return;
-                        const h = Self.headerOf(p);
-                        if (h.magic != header_magic) std.debug.panic("GC mark of non-GC cell at 0x{x} from index {d}", .{ @intFromPtr(p), index });
-                        pv.markHeader(h);
-                    }
-                    pub fn markVariable(pv: *PV, name: []const u8, cell: ?*anyopaque) void {
-                        const p = cell orelse return;
-                        const h = Self.headerOf(p);
-                        if (h.magic != header_magic) std.debug.panic("GC mark of non-GC cell at 0x{x} from variable {s}", .{ @intFromPtr(p), name });
-                        pv.markHeader(h);
-                    }
-                    pub fn markInternal(pv: *PV, name: []const u8, cell: ?*anyopaque) void {
-                        const p = cell orelse return;
-                        const h = Self.headerOf(p);
-                        if (h.magic != header_magic) std.debug.panic("GC mark of non-GC cell at 0x{x} from internal slot {s}", .{ @intFromPtr(p), name });
-                        pv.markHeader(h);
-                    }
-                    pub fn isManaged(pv: *PV, cell: ?*anyopaque) bool {
-                        const p = cell orelse return false;
-                        return pv.heap.headerForPayload(p) != null;
-                    }
-                    pub fn isMarked(_: *PV, cell: ?*anyopaque) bool {
-                        const p = cell orelse return false;
-                        const h = Self.headerOf(p);
-                        std.debug.assert(h.magic == header_magic);
-                        return headerFlagLoad(h, header_marked, .monotonic);
-                    }
-                    pub fn markConservativeWord(pv: *PV, word: usize) void {
-                        const h = pv.heap.headerForInteriorAddress(word) orelse return;
-                        pv.markHeader(h);
-                    }
-                    pub fn markConservativeWords(pv: *PV, start: [*]const usize, words: usize) void {
-                        var i: usize = 0;
-                        while (i < words) : (i += 1) pv.markConservativeWord(start[i]);
-                    }
-                    pub fn minorTraceEpoch(_: *PV) u64 {
-                        return 0;
-                    }
-                    pub fn concurrent(_: *PV) bool {
-                        return false;
-                    }
-                    pub fn deferToFinish(pv: *PV, cell: *anyopaque) void {
-                        // World is stopped; trace immediately via local stack.
-                        pv.worker.local_stack.append(pv.heap.aux, Self.headerOf(cell)) catch {
+                inline fn markHeader(pv: *PV, h: *Header) void {
+                    if (!headerFlagSetIfClear(h, header_marked, .acq_rel)) return;
+                    pv.worker.local_marked += 1;
+                    if (!isLeafKind(h.kind)) {
+                        pv.worker.local_stack.append(pv.heap.aux, h) catch {
                             pv.oom = true;
                             pv.worker.pool.oom.store(true, .release);
                         };
-                    }
-                    pub fn markWeak(pv: *PV, slot: *?*anyopaque) void {
-                        pv.worker.local_weak_slots.append(pv.heap.aux, slot) catch {
-                            pv.oom = true;
-                            pv.worker.pool.oom.store(true, .release);
-                        };
-                    }
-                    pub fn markWeakAtomic(pv: *PV, slot: *std.atomic.Value(?*anyopaque)) void {
-                        pv.worker.local_weak_atomic_slots.append(pv.heap.aux, slot) catch {
-                            pv.oom = true;
-                            pv.worker.pool.oom.store(true, .release);
-                        };
-                    }
-                };
-
-                inline fn noteWeakContainerLocal(w: *W, h: *Header) void {
-                    if (comptime @hasDecl(Binding, "isWeakContainer")) {
-                        if (Binding.isWeakContainer(h.kind)) {
-                            if (headerFlagSetIfClear(h, header_weak_queued, .acq_rel)) {
-                                w.local_weak_containers.append(w.heap.aux, h) catch {
-                                    w.pool.oom.store(true, .release);
-                                };
-                            }
-                        }
                     }
                 }
 
-                fn run(w: *W) void {
-                    var pv = ParallelVisitor{ .worker = w, .heap = w.heap };
-                    var is_active = false;
-                    while (true) {
-                        while (w.local_stack.pop()) |h| {
-                            if (w.local_stack.items.len != 0)
-                                @prefetch(w.local_stack.items[w.local_stack.items.len - 1], .{ .rw = .read, .locality = 1 });
-                            // Share half of our local stack when other workers are idle.
-                            if (w.local_stack.items.len >= 128 and w.pool.idle_count.load(.monotonic) > 0) {
-                                const donate = w.local_stack.items.len / 2;
-                                const start = w.local_stack.items.len - donate;
-                                spinLockAcquire(&w.pool.lock);
-                                w.pool.shared_stack.appendSlice(w.heap.aux, w.local_stack.items[start..]) catch {
-                                    w.pool.oom.store(true, .release);
-                                };
-                                spinLockRelease(&w.pool.lock);
-                                w.local_stack.items.len = start;
-                            }
-                            w.noteWeakContainerLocal(h);
-                            Binding.trace(payloadOf(h), h.kind, &pv);
+                pub fn mark(pv: *PV, cell: ?*anyopaque) void {
+                    const p = cell orelse return;
+                    pv.markNonNull(p);
+                }
+                pub inline fn markNonNull(pv: *PV, cell: *anyopaque) void {
+                    const h = Self.headerOf(cell);
+                    if (h.magic != header_magic) std.debug.panic("GC mark of non-GC cell at 0x{x}", .{@intFromPtr(cell)});
+                    pv.markHeader(h);
+                }
+                pub fn markSlice(pv: *PV, cells: []const ?*anyopaque) void {
+                    for (cells, 0..) |cell, i| {
+                        if (i + 2 < cells.len) {
+                            if (cells[i + 2]) |ahead|
+                                @prefetch(Self.headerOf(ahead), .{ .rw = .read, .locality = 1 });
                         }
+                        if (cell) |p| pv.markNonNull(p);
+                    }
+                }
+                pub fn markProperty(pv: *PV, name: []const u8, cell: ?*anyopaque) void {
+                    const p = cell orelse return;
+                    const h = Self.headerOf(p);
+                    if (h.magic != header_magic) std.debug.panic("GC mark of non-GC cell at 0x{x} from property {s}", .{ @intFromPtr(p), name });
+                    pv.markHeader(h);
+                }
+                pub fn markIndex(pv: *PV, index: usize, cell: ?*anyopaque) void {
+                    const p = cell orelse return;
+                    const h = Self.headerOf(p);
+                    if (h.magic != header_magic) std.debug.panic("GC mark of non-GC cell at 0x{x} from index {d}", .{ @intFromPtr(p), index });
+                    pv.markHeader(h);
+                }
+                pub fn markVariable(pv: *PV, name: []const u8, cell: ?*anyopaque) void {
+                    const p = cell orelse return;
+                    const h = Self.headerOf(p);
+                    if (h.magic != header_magic) std.debug.panic("GC mark of non-GC cell at 0x{x} from variable {s}", .{ @intFromPtr(p), name });
+                    pv.markHeader(h);
+                }
+                pub fn markInternal(pv: *PV, name: []const u8, cell: ?*anyopaque) void {
+                    const p = cell orelse return;
+                    const h = Self.headerOf(p);
+                    if (h.magic != header_magic) std.debug.panic("GC mark of non-GC cell at 0x{x} from internal slot {s}", .{ @intFromPtr(p), name });
+                    pv.markHeader(h);
+                }
+                pub fn isManaged(pv: *PV, cell: ?*anyopaque) bool {
+                    const p = cell orelse return false;
+                    return pv.heap.headerForPayload(p) != null;
+                }
+                pub fn isMarked(_: *PV, cell: ?*anyopaque) bool {
+                    const p = cell orelse return false;
+                    const h = Self.headerOf(p);
+                    std.debug.assert(h.magic == header_magic);
+                    return headerFlagLoad(h, header_marked, .monotonic);
+                }
+                pub fn markConservativeWord(pv: *PV, word: usize) void {
+                    const h = pv.heap.headerForInteriorAddress(word) orelse return;
+                    pv.markHeader(h);
+                }
+                pub fn markConservativeWords(pv: *PV, start: [*]const usize, words: usize) void {
+                    var i: usize = 0;
+                    while (i < words) : (i += 1) pv.markConservativeWord(start[i]);
+                }
+                pub fn minorTraceEpoch(_: *PV) u64 {
+                    return 0;
+                }
+                pub fn concurrent(_: *PV) bool {
+                    return false;
+                }
+                pub fn deferToFinish(pv: *PV, cell: *anyopaque) void {
+                    pv.worker.local_stack.append(pv.heap.aux, Self.headerOf(cell)) catch {
+                        pv.oom = true;
+                        pv.worker.pool.oom.store(true, .release);
+                    };
+                }
+                pub fn markWeak(pv: *PV, slot: *?*anyopaque) void {
+                    pv.worker.local_weak_slots.append(pv.heap.aux, slot) catch {
+                        pv.oom = true;
+                        pv.worker.pool.oom.store(true, .release);
+                    };
+                }
+                pub fn markWeakAtomic(pv: *PV, slot: *std.atomic.Value(?*anyopaque)) void {
+                    pv.worker.local_weak_atomic_slots.append(pv.heap.aux, slot) catch {
+                        pv.oom = true;
+                        pv.worker.pool.oom.store(true, .release);
+                    };
+                }
+            };
 
-                        spinLockAcquire(&w.pool.lock);
-                        const avail = w.pool.shared_stack.items.len;
-                        if (avail > 0) {
-                            const take = @min(@as(usize, 64), @max(@as(usize, 1), avail / w.pool.worker_count));
-                            const start = avail - take;
-                            w.local_stack.appendSlice(w.heap.aux, w.pool.shared_stack.items[start..]) catch {
+            inline fn noteWeakContainerLocal(w: *W, h: *Header) void {
+                if (comptime @hasDecl(Binding, "isWeakContainer")) {
+                    if (Binding.isWeakContainer(h.kind)) {
+                        if (headerFlagSetIfClear(h, header_weak_queued, .acq_rel)) {
+                            w.local_weak_containers.append(w.heap.aux, h) catch {
                                 w.pool.oom.store(true, .release);
                             };
+                        }
+                    }
+                }
+            }
+
+            fn runCycle(w: *W) void {
+                var pv = ParallelVisitor{ .worker = w, .heap = w.heap };
+                var is_active = w.local_stack.items.len != 0;
+                while (true) {
+                    while (w.local_stack.pop()) |h| {
+                        if (w.local_stack.items.len != 0)
+                            @prefetch(w.local_stack.items[w.local_stack.items.len - 1], .{ .rw = .read, .locality = 1 });
+                        // Share half of our local stack when other workers are idle.
+                        if (w.local_stack.items.len >= 32 and w.pool.idle_count.load(.monotonic) > 0) {
+                            const donate = w.local_stack.items.len / 2;
+                            const start = w.local_stack.items.len - donate;
+                            spinLockAcquire(&w.pool.lock);
+                            if (w.pool.shared_stack.appendSlice(w.heap.aux, w.local_stack.items[start..])) {
+                                w.local_stack.items.len = start;
+                            } else |_| {
+                                w.pool.oom.store(true, .release);
+                            }
+                            spinLockRelease(&w.pool.lock);
+                        }
+                        w.noteWeakContainerLocal(h);
+                        Binding.trace(payloadOf(h), h.kind, &pv);
+                    }
+
+                    spinLockAcquire(&w.pool.lock);
+                    if (w.pool.oom.load(.acquire)) {
+                        if (is_active) {
+                            w.pool.active_workers -= 1;
+                            is_active = false;
+                        }
+                        w.pool.done = true;
+                        spinLockRelease(&w.pool.lock);
+                        break;
+                    }
+                    const avail = w.pool.shared_stack.items.len;
+                    if (avail > 0) {
+                        const take = @min(@as(usize, 64), @max(@as(usize, 1), avail / w.pool.worker_count));
+                        const start = avail - take;
+                        if (w.local_stack.appendSlice(w.heap.aux, w.pool.shared_stack.items[start..])) {
                             w.pool.shared_stack.items.len = start;
                             if (!is_active) {
                                 w.pool.active_workers += 1;
@@ -3243,61 +3262,218 @@ pub fn Heap(comptime Binding: type) type {
                             }
                             spinLockRelease(&w.pool.lock);
                             continue;
-                        }
-                        if (is_active) {
-                            w.pool.active_workers -= 1;
-                            is_active = false;
-                        }
-                        if (w.pool.active_workers == 0 or w.pool.done) {
+                        } else |_| {
+                            w.pool.oom.store(true, .release);
+                            if (is_active) {
+                                w.pool.active_workers -= 1;
+                                is_active = false;
+                            }
                             w.pool.done = true;
                             spinLockRelease(&w.pool.lock);
                             break;
                         }
-                        _ = w.pool.idle_count.fetchAdd(1, .monotonic);
+                    }
+                    if (is_active) {
+                        w.pool.active_workers -= 1;
+                        is_active = false;
+                    }
+                    if (w.pool.active_workers == 0 or w.pool.done) {
+                        w.pool.done = true;
                         spinLockRelease(&w.pool.lock);
-                        std.Thread.yield() catch std.atomic.spinLoopHint();
-                        _ = w.pool.idle_count.fetchSub(1, .monotonic);
+                        break;
+                    }
+                    _ = w.pool.idle_count.fetchAdd(1, .monotonic);
+                    spinLockRelease(&w.pool.lock);
+                    std.Thread.yield() catch std.atomic.spinLoopHint();
+                    _ = w.pool.idle_count.fetchSub(1, .monotonic);
+                }
+            }
+
+            fn bgMain(w: *W) void {
+                const pool = w.pool;
+                var seen_epoch: u32 = 0;
+                while (true) {
+                    while (true) {
+                        const cur = pool.epoch.load(.acquire);
+                        if (cur != seen_epoch) {
+                            seen_epoch = cur;
+                            break;
+                        }
+                        if (comptime !builtin.single_threaded and @hasDecl(std.Thread, "Futex")) {
+                            std.Thread.Futex.wait(&pool.epoch, seen_epoch);
+                        } else {
+                            std.Thread.yield() catch std.atomic.spinLoopHint();
+                        }
+                    }
+                    if (pool.stop.load(.acquire)) return;
+                    w.runCycle();
+                    if (pool.finished_bg.fetchAdd(1, .acq_rel) + 1 == pool.spawned) {
+                        if (comptime !builtin.single_threaded and @hasDecl(std.Thread, "Futex")) {
+                            std.Thread.Futex.wake(&pool.finished_bg, 1);
+                        }
                     }
                 }
-            };
-
-            var pool = SharedPool{ .worker_count = worker_count };
-            std.mem.swap(std.ArrayListUnmanaged(*Header), &self.mark_stack, &pool.shared_stack);
-
-            var workers: [max_workers]ParallelWorker = undefined;
-            for (0..worker_count) |i| {
-                workers[i] = .{ .heap = self, .pool = &pool };
             }
+        };
 
-            var threads: [max_workers]std.Thread = undefined;
+        const MarkPool = struct {
+            heap: *Self,
+            worker_count: usize,
+            spawned: usize = 0,
+            threads: [max_mark_workers - 1]std.Thread = undefined,
+            workers: [max_mark_workers]ParallelWorker = undefined,
+            epoch: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+            stop: std.atomic.Value(bool) = .init(false),
+            finished_bg: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+            lock: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+            idle_count: std.atomic.Value(usize) align(std.atomic.cache_line) = .init(0),
+            oom: std.atomic.Value(bool) = .init(false),
+            shared_stack: std.ArrayListUnmanaged(*Header) = .empty,
+            active_workers: usize = 0,
+            done: bool = false,
+        };
+
+        fn ensureMarkPool(self: *Self) ?*MarkPool {
+            if (comptime builtin.single_threaded) return null;
+            if (self.mark_pool) |pool| return pool;
+            const target_workers = @min(self.mark_threads, max_mark_workers);
+            if (target_workers <= 1) return null;
+            const pool = self.aux.create(MarkPool) catch return null;
+            pool.* = .{
+                .heap = self,
+                .worker_count = target_workers,
+            };
+            for (0..target_workers) |i| {
+                pool.workers[i] = .{ .heap = self, .pool = pool };
+            }
             var spawned: usize = 0;
-            for (1..worker_count) |i| {
-                threads[spawned] = std.Thread.spawn(.{}, ParallelWorker.run, .{&workers[i]}) catch break;
+            for (1..target_workers) |i| {
+                pool.threads[spawned] = std.Thread.spawn(.{}, ParallelWorker.bgMain, .{&pool.workers[i]}) catch break;
                 spawned += 1;
             }
-            // Main thread participates as worker 0.
-            workers[0].run();
-            for (threads[0..spawned]) |*t| t.join();
+            if (spawned == 0) {
+                self.aux.destroy(pool);
+                return null;
+            }
+            pool.spawned = spawned;
+            pool.worker_count = spawned + 1;
+            self.mark_pool = pool;
+            return pool;
+        }
 
-            std.mem.swap(std.ArrayListUnmanaged(*Header), &self.mark_stack, &pool.shared_stack);
-            if (pool.oom.load(.acquire)) self.noteMarkWorkFailure();
-
-            self.lockWeak();
-            for (workers[0..worker_count]) |*w| {
-                self.marked_count += w.local_marked;
-                if (w.local_weak_slots.items.len != 0) {
-                    self.weak_slots.appendSlice(self.aux, w.local_weak_slots.items) catch self.noteMarkWorkFailure();
+        fn destroyMarkPool(self: *Self) void {
+            const pool = self.mark_pool orelse return;
+            self.mark_pool = null;
+            if (comptime !builtin.single_threaded) {
+                pool.stop.store(true, .release);
+                _ = pool.epoch.fetchAdd(1, .release);
+                if (comptime @hasDecl(std.Thread, "Futex")) {
+                    std.Thread.Futex.wake(&pool.epoch, std.math.maxInt(u32));
                 }
-                if (w.local_weak_atomic_slots.items.len != 0) {
-                    self.weak_atomic_slots.appendSlice(self.aux, w.local_weak_atomic_slots.items) catch self.noteMarkWorkFailure();
-                }
-                if (w.local_weak_containers.items.len != 0) {
-                    self.weak_containers.appendSlice(self.aux, w.local_weak_containers.items) catch self.noteMarkWorkFailure();
-                }
+                for (pool.threads[0..pool.spawned]) |*t| t.join();
+            }
+            for (pool.workers[0..pool.worker_count]) |*w| {
                 w.local_stack.deinit(self.aux);
                 w.local_weak_slots.deinit(self.aux);
                 w.local_weak_atomic_slots.deinit(self.aux);
                 w.local_weak_containers.deinit(self.aux);
+            }
+            pool.shared_stack.deinit(self.aux);
+            self.aux.destroy(pool);
+        }
+
+        fn drainMarkStackParallel(self: *Self) void {
+            const pool = self.ensureMarkPool() orelse {
+                _ = self.markStepInternal(0);
+                return;
+            };
+            pool.heap = self;
+            pool.oom.store(false, .monotonic);
+            pool.idle_count.store(0, .monotonic);
+            pool.done = false;
+            pool.finished_bg.store(0, .monotonic);
+            pool.shared_stack.clearRetainingCapacity();
+
+            // Pre-distribute root work across workers before waking them so
+            // multi-root graphs start tracing with zero initial lock contention.
+            var initial_active: usize = 0;
+            const total_roots = self.mark_stack.items.len;
+            const n_workers = pool.worker_count;
+            for (0..n_workers) |i| {
+                const w = &pool.workers[i];
+                w.heap = self;
+                w.local_marked = 0;
+                w.local_stack.clearRetainingCapacity();
+                w.local_weak_slots.clearRetainingCapacity();
+                w.local_weak_atomic_slots.clearRetainingCapacity();
+                w.local_weak_containers.clearRetainingCapacity();
+            }
+            if (total_roots >= n_workers) {
+                const base = total_roots / n_workers;
+                const rem = total_roots % n_workers;
+                var offset: usize = 0;
+                for (0..n_workers) |i| {
+                    const count = base + @as(usize, if (i < rem) 1 else 0);
+                    pool.workers[i].local_stack.appendSlice(self.aux, self.mark_stack.items[offset .. offset + count]) catch {
+                        pool.oom.store(true, .release);
+                    };
+                    offset += count;
+                    if (pool.workers[i].local_stack.items.len != 0) initial_active += 1;
+                }
+                self.mark_stack.clearRetainingCapacity();
+            } else {
+                for (self.mark_stack.items, 0..) |h, i| {
+                    pool.workers[i].local_stack.append(self.aux, h) catch {
+                        pool.oom.store(true, .release);
+                    };
+                    if (pool.workers[i].local_stack.items.len != 0) initial_active += 1;
+                }
+                self.mark_stack.clearRetainingCapacity();
+            }
+            pool.active_workers = initial_active;
+
+            if (pool.oom.load(.acquire)) {
+                self.noteMarkWorkFailure();
+                return;
+            }
+
+            // Wake persistent background workers via Futex epoch increment.
+            _ = pool.epoch.fetchAdd(1, .release);
+            if (comptime !builtin.single_threaded and @hasDecl(std.Thread, "Futex")) {
+                std.Thread.Futex.wake(&pool.epoch, std.math.maxInt(u32));
+            }
+
+            // Main thread participates as worker 0.
+            pool.workers[0].runCycle();
+
+            // Wait for all background workers to complete this cycle.
+            while (true) {
+                const done_bg = pool.finished_bg.load(.acquire);
+                if (done_bg == pool.spawned) break;
+                if (comptime !builtin.single_threaded and @hasDecl(std.Thread, "Futex")) {
+                    std.Thread.Futex.wait(&pool.finished_bg, done_bg);
+                } else {
+                    std.Thread.yield() catch std.atomic.spinLoopHint();
+                }
+            }
+
+            if (pool.oom.load(.acquire)) self.noteMarkWorkFailure();
+
+            self.lockWeak();
+            for (pool.workers[0..n_workers]) |*w| {
+                self.marked_count += w.local_marked;
+                if (w.local_weak_slots.items.len != 0) {
+                    self.weak_slots.appendSlice(self.aux, w.local_weak_slots.items) catch self.noteMarkWorkFailure();
+                    w.local_weak_slots.clearRetainingCapacity();
+                }
+                if (w.local_weak_atomic_slots.items.len != 0) {
+                    self.weak_atomic_slots.appendSlice(self.aux, w.local_weak_atomic_slots.items) catch self.noteMarkWorkFailure();
+                    w.local_weak_atomic_slots.clearRetainingCapacity();
+                }
+                if (w.local_weak_containers.items.len != 0) {
+                    self.weak_containers.appendSlice(self.aux, w.local_weak_containers.items) catch self.noteMarkWorkFailure();
+                    w.local_weak_containers.clearRetainingCapacity();
+                }
             }
             self.unlockWeak();
         }
@@ -3552,7 +3728,7 @@ pub fn Heap(comptime Binding: type) type {
             self.weak_slots.clearRetainingCapacity();
             self.weak_atomic_slots.clearRetainingCapacity();
             self.unlockWeak();
-            self.addr_index_built = false;
+            self.addr_index_built.store(false, .release);
             return .{
                 .status = .compacted,
                 .moved_cells = records.items.len,
@@ -3662,7 +3838,7 @@ pub fn Heap(comptime Binding: type) type {
             self.weak_slots.clearRetainingCapacity();
             self.weak_atomic_slots.clearRetainingCapacity();
             self.unlockWeak();
-            self.addr_index_built = false;
+            self.addr_index_built.store(false, .release);
             self.marking.store(true, .release);
             if (self.parallel) self.unlockAlloc();
 
@@ -3925,7 +4101,7 @@ pub fn Heap(comptime Binding: type) type {
             self.barrier_buf.ensureTotalCapacity(self.aux, self.live_cells) catch self.noteMarkWorkFailure();
             self.born_concurrent.clearRetainingCapacity();
             self.deferred_trace.clearRetainingCapacity();
-            self.addr_index_built = false;
+            self.addr_index_built.store(false, .release);
             self.marking.store(true, .release);
             self.concurrent.store(true, .release);
             self.unlockAlloc();
@@ -4190,7 +4366,7 @@ pub fn Heap(comptime Binding: type) type {
             self.weak_atomic_slots.clearRetainingCapacity();
             self.unlockWeak();
             self.deferred_trace.clearRetainingCapacity();
-            self.addr_index_built = false;
+            self.addr_index_built.store(false, .release);
             self.collection_kind = .full;
             self.reopenShardedPublication();
             self.publishCollectionPhase(if (aborted_kind == .minor) .minor_abort else .full_abort);
@@ -4596,7 +4772,7 @@ pub fn Heap(comptime Binding: type) type {
             self.weak_containers.clearRetainingCapacity();
             self.trimEmptyScratchList(*Header, &self.weak_containers);
             self.addr_index.clearRetainingCapacity();
-            self.addr_index_built = false;
+            self.addr_index_built.store(false, .release);
             self.trimEmptyScratchList(AddrEntry, &self.addr_index);
             if (self.payload_index.count() == 0 and
                 self.payload_index.capacity() > self.retainedScratchEntryLimit())
@@ -4616,9 +4792,19 @@ pub fn Heap(comptime Binding: type) type {
             self.trimEmptyScratchList(*Header, &self.barrier_buf);
             self.trimEmptyScratchList(*Header, &self.born_concurrent);
             self.trimEmptyScratchList(*Header, &self.deferred_trace);
+            if (self.mark_pool) |pool| {
+                self.trimEmptyScratchList(*Header, &pool.shared_stack);
+                for (pool.workers[0..pool.worker_count]) |*w| {
+                    self.trimEmptyScratchList(*Header, &w.local_stack);
+                    self.trimEmptyScratchList(*?*anyopaque, &w.local_weak_slots);
+                    self.trimEmptyScratchList(*std.atomic.Value(?*anyopaque), &w.local_weak_atomic_slots);
+                    self.trimEmptyScratchList(*Header, &w.local_weak_containers);
+                }
+            }
         }
 
         fn deinitImpl(self: *Self, free_cell_storage: bool) void {
+            self.destroyMarkPool();
             self.finishSweeping();
             _ = self.closeAndFoldPublicationShards();
             var release_cache: if (@hasDecl(Binding, "freeCellStorageBatch")) ReleaseBatchCache else void =
@@ -4642,7 +4828,7 @@ pub fn Heap(comptime Binding: type) type {
                 release_cache.flushAll(self.ctx);
             self.all = null;
             self.young_all = null;
-            self.addr_index_built = false;
+            self.addr_index_built.store(false, .release);
             self.young_marks_clear = true;
             self.payload_index.deinit(self.backing);
             self.payload_index = .empty;
