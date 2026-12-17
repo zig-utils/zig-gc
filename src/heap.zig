@@ -43,6 +43,21 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const sync = @import("sync.zig");
+const relocation_mod = @import("relocation.zig");
+
+pub const StableCellId = sync.StableCellId;
+pub const RelocationState = relocation_mod.RelocationState;
+pub const RelocationRecord = relocation_mod.RelocationRecord;
+pub const RelocationVisitor = relocation_mod.RelocationVisitor;
+
+const next_minor_trace_epoch = &sync.next_minor_trace_epoch;
+const stable_cell_id_block_size = sync.stable_cell_id_block_size;
+const allocateStableCellId = sync.allocateStableCellId;
+const allocateStableCellIdRange = sync.allocateStableCellIdRange;
+const spinLockAcquire = sync.spinLockAcquire;
+const spinLockRelease = sync.spinLockRelease;
+const global_weak_lock = &sync.global_weak_lock;
 
 // Zig 0.17 renamed the optimization enum tags from title case to lowercase
 // (`.Debug` -> `.debug`). Comparing on the tag name keeps this source
@@ -80,173 +95,6 @@ pub const InteriorOwnership = union(enum) {
     owned_empty,
     allocation: *anyopaque,
 };
-
-/// Process-unique, address-independent identity for one collector cell. IDs are
-/// non-zero, never recycled, and remain attached to a cell when compaction
-/// relocates its storage. Embedders may use them for diagnostics such as heap
-/// snapshots, but must not expose them as mutable language state.
-pub const StableCellId = enum(u64) {
-    _,
-
-    pub fn init(raw: u64) StableCellId {
-        std.debug.assert(raw != 0);
-        return @fromBackingInt(@intCast(raw));
-    }
-};
-
-/// Process-unique stamps for minor trace attempts. Bindings compare them with
-/// marks they leave on shared non-cell containers, which may be reachable from
-/// several heaps, so a stamp must never repeat across heaps or attempts.
-var next_minor_trace_epoch: std.atomic.Value(u64) = .init(1);
-
-const stable_cell_id_block_size: u64 = 4096;
-var next_stable_cell_id: std.atomic.Value(u64) = .init(1);
-threadlocal var stable_cell_id_next: u64 = 0;
-threadlocal var stable_cell_id_end: u64 = 0;
-
-fn allocateStableCellIdRange(count: usize) u64 {
-    std.debug.assert(count > 0);
-    const n: u64 = @intCast(count);
-    if (stable_cell_id_end - stable_cell_id_next >= n) {
-        const id = stable_cell_id_next;
-        stable_cell_id_next += n;
-        return id;
-    }
-    const block = @max(stable_cell_id_block_size, n);
-    const first = next_stable_cell_id.fetchAdd(block, .monotonic);
-    if (first == 0 or first > std.math.maxInt(u64) - block)
-        @panic("zig-gc stable cell identity exhausted");
-    if (block > n) {
-        stable_cell_id_next = first + n;
-        stable_cell_id_end = first + block;
-    }
-    return first;
-}
-
-fn allocateStableCellId() StableCellId {
-    return .init(allocateStableCellIdRange(1));
-}
-
-pub const RelocationState = enum {
-    reserved,
-    copied,
-    rewritten,
-};
-
-pub fn RelocationRecord(comptime Kind: type) type {
-    return struct {
-        id: StableCellId,
-        kind: Kind,
-        size: usize,
-        old_payload: *anyopaque,
-        new_payload: *anyopaque,
-        state: RelocationState = .reserved,
-    };
-}
-
-/// Infallible old→new resolver handed to binding rewrite hooks after every
-/// destination has been reserved. Cells absent from the plan are pinned and
-/// retain their address. Dead weak targets have already been cleared before
-/// relocation begins, so every non-null weak target follows the same mapping.
-pub fn RelocationVisitor(comptime Kind: type) type {
-    return struct {
-        const Record = RelocationRecord(Kind);
-        records: []const Record,
-        index: *const std.AutoHashMapUnmanaged(usize, usize),
-        min_old: usize = 0,
-        max_old: usize = std.math.maxInt(usize),
-
-        pub fn resolve(self: *const @This(), old_payload: *anyopaque) *anyopaque {
-            const addr = @intFromPtr(old_payload);
-            if (addr < self.min_old or addr > self.max_old) return old_payload;
-            const record_index = self.index.get(addr) orelse return old_payload;
-            const record = &self.records[record_index];
-            std.debug.assert(record.old_payload == old_payload);
-            return record.new_payload;
-        }
-
-        pub fn moved(self: *const @This(), old_payload: *anyopaque) bool {
-            const addr = @intFromPtr(old_payload);
-            if (addr < self.min_old or addr > self.max_old) return false;
-            return self.index.contains(addr);
-        }
-
-        pub fn stableId(self: *const @This(), old_payload: *anyopaque) ?StableCellId {
-            const addr = @intFromPtr(old_payload);
-            if (addr < self.min_old or addr > self.max_old) return null;
-            const record_index = self.index.get(addr) orelse return null;
-            return self.records[record_index].id;
-        }
-    };
-}
-
-const use_pthread_weak_lock = builtin.link_libc and switch (builtin.os.tag) {
-    .linux,
-    .macos,
-    .ios,
-    .tvos,
-    .watchos,
-    .visionos,
-    .freebsd,
-    .netbsd,
-    .openbsd,
-    .dragonfly,
-    => true,
-    else => false,
-};
-
-inline fn spinLockAcquire(state: *std.atomic.Value(u32)) void {
-    var spins: usize = 0;
-    while (state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
-        while (state.load(.monotonic) != 0) : (spins += 1) {
-            // Read-spin (TTAS) while a peer owns the short critical section
-            // instead of issuing a failing CAS on every pass, and yield
-            // periodically to prevent CPU starvation on saturated heaps.
-            if ((spins & 0x3f) == 0x3f)
-                std.Thread.yield() catch {}
-            else
-                std.atomic.spinLoopHint();
-        }
-    }
-}
-
-inline fn spinLockRelease(state: *std.atomic.Value(u32)) void {
-    state.store(0, .release);
-}
-
-const WeakLock = if (use_pthread_weak_lock) struct {
-    mutex: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
-
-    inline fn lock(self: *@This()) void {
-        std.debug.assert(std.c.pthread_mutex_lock(&self.mutex) == .SUCCESS);
-    }
-
-    inline fn unlock(self: *@This()) void {
-        std.debug.assert(std.c.pthread_mutex_unlock(&self.mutex) == .SUCCESS);
-    }
-
-    inline fn deinit(self: *@This()) void {
-        std.debug.assert(std.c.pthread_mutex_destroy(&self.mutex) == .SUCCESS);
-    }
-} else struct {
-    state: std.atomic.Value(u32) = .init(0),
-
-    inline fn lock(self: *@This()) void {
-        spinLockAcquire(&self.state);
-    }
-
-    inline fn unlock(self: *@This()) void {
-        spinLockRelease(&self.state);
-    }
-
-    inline fn deinit(_: *@This()) void {}
-};
-
-// Weak-slot tracing is collector scratch state, not heap policy. Serialize it
-// with one process-wide lock so independent heaps created/destroyed on parallel
-// threads do not expose allocator address reuse to ThreadSanitizer as two
-// different per-heap mutexes protecting the same scratch page.
-var global_weak_lock: WeakLock = .{};
 
 pub fn Heap(comptime Binding: type) type {
     return struct {
