@@ -5444,3 +5444,28 @@ test "free_batch_unpublishes, commitRelocationBatch, unpublishCellAllocationBatc
     rt.pool.publishCellAllocation(raw_ptrs[0], 0);
     rt.pool.publishCellAllocation(raw_ptrs[1], 0);
 }
+
+test "the scratch allocator can change once a collection has left its lists empty" {
+    const a = std.testing.allocator;
+    var rt = TestRT{};
+    defer rt.roots.deinit(a);
+    defer rt.finalized.deinit(a);
+
+    var first = std.testing.FailingAllocator.init(a, .{});
+    var second = std.testing.FailingAllocator.init(a, .{});
+    var heap = Heap(TestRT).init(a, &rt);
+    heap.setAuxAllocator(first.allocator());
+    heap.setAutoTrimScratch(false);
+    defer heap.deinit();
+
+    const root = try heap.createInit(TestRT.Node, .node, .{ .id = 1 });
+    try rt.roots.append(a, root);
+    heap.collect();
+    try std.testing.expect(heap.mark_stack.capacity != 0);
+
+    heap.setAuxAllocator(second.allocator());
+    try std.testing.expectEqual(first.allocated_bytes, first.freed_bytes);
+    heap.collect();
+    try std.testing.expect(second.allocated_bytes != 0);
+    try std.testing.expectEqual(@as(usize, 1), heap.live_cells);
+}

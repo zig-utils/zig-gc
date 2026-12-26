@@ -1039,24 +1039,30 @@ pub fn Heap(comptime Binding: type) type {
         }
 
         /// Install a thread-safe scratch allocator for concurrent marking (M3).
-        /// Must be called right after `init`, before any allocation, since
-        /// `mark_stack`/`barrier_buf` must be freed with the same allocator they
-        /// were grown with. A no-op conceptually for M1/M2 (leave it as `backing`).
+        /// Must be called while no collection runs and every scratch list is
+        /// empty. A no-op conceptually for M1/M2 (leave it as `backing`).
         pub fn setAuxAllocator(self: *Self, aux: std.mem.Allocator) void {
             std.debug.assert(!self.marking.load(.acquire));
-            std.debug.assert(self.mark_stack.capacity == 0);
-            std.debug.assert(self.weak_slots.capacity == 0);
-            std.debug.assert(self.weak_atomic_slots.capacity == 0);
-            std.debug.assert(self.weak_containers.capacity == 0);
-            std.debug.assert(self.minor_survivors.capacity == 0);
-            std.debug.assert(self.minor_retired_owners.capacity == 0);
-            std.debug.assert(self.relocation_records.capacity == 0);
-            std.debug.assert(self.barrier_buf.capacity == 0);
-            std.debug.assert(self.born_concurrent.capacity == 0);
-            std.debug.assert(self.deferred_trace.capacity == 0);
-            std.debug.assert(self.remembered_owners.capacity == 0);
-            std.debug.assert(self.remembered_targets.capacity == 0);
-            std.debug.assert(self.addr_index.capacity == 0);
+            // A collection may leave empty lists with room for the next one.
+            // They belong to the allocator that they were grown with.
+            inline for (.{
+                &self.mark_stack,
+                &self.weak_slots,
+                &self.weak_atomic_slots,
+                &self.weak_containers,
+                &self.minor_survivors,
+                &self.minor_retired_owners,
+                &self.relocation_records,
+                &self.barrier_buf,
+                &self.born_concurrent,
+                &self.deferred_trace,
+                &self.remembered_owners,
+                &self.remembered_targets,
+                &self.addr_index,
+            }) |list| {
+                std.debug.assert(list.items.len == 0);
+                list.clearAndFree(self.aux);
+            }
             std.debug.assert(self.mark_pool == null);
             self.aux = aux;
         }
@@ -2456,7 +2462,7 @@ pub fn Heap(comptime Binding: type) type {
             }
             if (born_grey) {
                 @branchHint(.unlikely);
-                self.all_marks_clear = false;
+                self.noteAllMarksClear(false);
                 if (self.concurrent.load(.acquire)) {
                     // Allocated on the mutator thread during a concurrent mark.
                     // Born marked (survives this cycle). Leaf kinds have no
@@ -3088,6 +3094,13 @@ pub fn Heap(comptime Binding: type) type {
             return self.mark_work_failed.load(.acquire);
         }
 
+        /// Record whether no cell carries a mark. Mutators of a parallel heap
+        /// publish born-grey cells at the same time, so the store is atomic. It
+        /// needs no order: a parallel heap whitens whatever the flag says.
+        inline fn noteAllMarksClear(self: *Self, clear: bool) void {
+            @atomicStore(bool, &self.all_marks_clear, clear, .monotonic);
+        }
+
         /// Atomically claim a white cell as grey (returns true once per cell).
         /// Under a concurrent mark the claim is a compare-and-set so the marker
         /// and a mutator's `writeBarrier` never both push the same cell; the
@@ -3099,7 +3112,7 @@ pub fn Heap(comptime Binding: type) type {
                 return true;
             }
             if ((h.flags & header_marked) != 0) return false;
-            self.all_marks_clear = false;
+            self.noteAllMarksClear(false);
             headerFlagSetPlain(h, header_marked);
             self.marked_count += 1;
             return true;
@@ -3211,7 +3224,7 @@ pub fn Heap(comptime Binding: type) type {
             self.publishCollectionPhase(.full_prepare_begin);
             self.collection_kind = .full;
             _ = self.closeAndFoldPublicationShards();
-            if (!self.all_marks_clear or self.parallel) {
+            if (self.parallel or !@atomicLoad(bool, &self.all_marks_clear, .monotonic)) {
                 var it = self.cellIterator();
                 while (it.next()) |h| {
                     if (!it.use_owned) {
@@ -3222,7 +3235,7 @@ pub fn Heap(comptime Binding: type) type {
             } else if (debug_build) {
                 self.assertAllMarksClear();
             }
-            self.all_marks_clear = false;
+            self.noteAllMarksClear(false);
             self.marked_count = 0;
             self.mark_stack.clearRetainingCapacity();
             self.weak_containers.clearRetainingCapacity();
@@ -3465,7 +3478,7 @@ pub fn Heap(comptime Binding: type) type {
             self.last_full_collection_bytes = self.bytes_live - self.young_bytes;
             self.threshold_bytes = self.nextFullThreshold((self.bytes_live - self.young_bytes) +| self.external_bytes.load(.acquire));
             self.young_marks_clear = true;
-            self.all_marks_clear = true;
+            self.noteAllMarksClear(true);
             self.nursery_force_full.store(false, .release);
             if (self.auto_trim_scratch) self.trimCollectorScratch();
             self.publishCollectionPhase(.full_sweep_end);
@@ -4617,7 +4630,7 @@ pub fn Heap(comptime Binding: type) type {
                 }
                 headerFlagStore(h, header_marked, false, .monotonic);
             }
-            self.all_marks_clear = false;
+            self.noteAllMarksClear(false);
             self.marked_count = 0;
             self.mark_stack.clearRetainingCapacity();
             self.weak_containers.clearRetainingCapacity();
@@ -4875,7 +4888,7 @@ pub fn Heap(comptime Binding: type) type {
         fn abortMarkAttempt(self: *Self) void {
             const aborted_kind = self.collection_kind;
             self.young_marks_clear = false;
-            self.all_marks_clear = false;
+            self.noteAllMarksClear(false);
             self.marking.store(false, .release);
             self.concurrent.store(false, .release);
             self.lockBarrier();
@@ -5263,9 +5276,9 @@ pub fn Heap(comptime Binding: type) type {
                 self.clearRemembered();
             self.young_marks_clear = true;
             if (!minor) {
-                self.all_marks_clear = !self.parallel;
+                self.noteAllMarksClear(!self.parallel);
             } else if (self.parallel) {
-                self.all_marks_clear = false;
+                self.noteAllMarksClear(false);
             }
             self.nursery_force_full.store(false, .release);
             if (self.auto_trim_scratch) self.trimCollectorScratch();
@@ -5412,7 +5425,7 @@ pub fn Heap(comptime Binding: type) type {
             self.young_all = null;
             self.addr_index_built.store(false, .release);
             self.young_marks_clear = true;
-            self.all_marks_clear = true;
+            self.noteAllMarksClear(true);
             self.payload_index.deinit(self.backing);
             self.payload_index = .empty;
             self.payload_index_complete = true;
