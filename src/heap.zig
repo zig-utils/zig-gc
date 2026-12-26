@@ -1039,10 +1039,17 @@ pub fn Heap(comptime Binding: type) type {
         }
 
         /// Install a thread-safe scratch allocator for concurrent marking (M3).
-        /// Must be called while no collection runs and every scratch list is
-        /// empty. A no-op conceptually for M1/M2 (leave it as `backing`).
+        /// Must be called while no collection runs and no old object is known to
+        /// refer to a young one. A no-op conceptually for M1/M2 (leave it as `backing`).
         pub fn setAuxAllocator(self: *Self, aux: std.mem.Allocator) void {
             std.debug.assert(!self.marking.load(.acquire));
+            // What the last collection found out about weak references and
+            // addresses is of no use to the next one (see trimCollectorScratch).
+            self.weak_slots.clearRetainingCapacity();
+            self.weak_atomic_slots.clearRetainingCapacity();
+            self.weak_containers.clearRetainingCapacity();
+            self.addr_index.clearRetainingCapacity();
+            self.addr_index_built.store(false, .release);
             // A collection may leave empty lists with room for the next one.
             // They belong to the allocator that they were grown with.
             inline for (.{
